@@ -1,0 +1,24 @@
+menu "RetroESP32-P4 Board Selection"
+
+    choice BOARD_TARGET
+        prompt "Target board"
+        default BOARD_GUITON_P4_43
+        help
+            Select the hardware board to build for.
+
+        config BOARD_GUITON_P4_43
+            bool "Guiton ESP32-P4 4.3\" (original)"
+            help
+                Original RetroESP32-P4 board with ES8311 codec.
+                LCD Reset=GPIO5, Backlight=GPIO23, PA=GPIO11, I2S_DIN=GPIO48.
+
+        config BOARD_WAVESHARE_P4_43
+            bool "Waveshare ESP32-P4-WIFI6-Touch-LCD-4.3"
+            help
+                Waveshare board with ES8311 codec.
+                LCD Reset=GPIO27, Backlight=GPIO26, PA=GPIO53, I2S_DIN=GPIO11.
+                Touch Reset=GPIO23.
+
+    endchoice
+
+endmenu

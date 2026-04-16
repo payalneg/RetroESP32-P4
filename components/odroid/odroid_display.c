@@ -32,13 +32,25 @@ static uint16_t *s_framebuffer = NULL;
 static bool s_fb_dirty = false;
 static bool s_backlight_init = false;
 
-/* ─── Backlight (LEDC on GPIO23) ──────────────────────────────── */
+/* ─── Backlight (LEDC PWM) ───────────────────────────────────── */
 #define BL_GPIO       LCD_BK_LIGHT_GPIO
+#define BL_FREQ_HZ    5000
+
+#if defined(CONFIG_BOARD_WAVESHARE_P4_43)
+/* Waveshare: 10-bit duty, inverted output, LEDC timer/channel 1 */
+#define BL_LEDC_CH    LEDC_CHANNEL_1
+#define BL_LEDC_TIMER LEDC_TIMER_1
+#define BL_DUTY_RES   LEDC_TIMER_10_BIT
+#define BL_DUTY_MAX   ((1 << 10) - 1)  /* 1023 */
+#define BL_OUTPUT_INVERT 1
+#else
+/* Guiton: 13-bit duty, direct output, LEDC timer/channel 0 */
 #define BL_LEDC_CH    LEDC_CHANNEL_0
 #define BL_LEDC_TIMER LEDC_TIMER_0
 #define BL_DUTY_RES   LEDC_TIMER_13_BIT
 #define BL_DUTY_MAX   ((1 << 13) - 1)  /* 8191 */
-#define BL_FREQ_HZ    5000
+#define BL_OUTPUT_INVERT 0
+#endif
 
 static void backlight_init(void)
 {
@@ -58,6 +70,7 @@ static void backlight_init(void)
         .timer_sel  = BL_LEDC_TIMER,
         .duty       = BL_DUTY_MAX,  /* start at full brightness */
         .hpoint     = 0,
+        .flags.output_invert = BL_OUTPUT_INVERT,
     };
     ledc_channel_config(&ch_cfg);
     ledc_fade_func_install(0);

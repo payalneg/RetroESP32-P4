@@ -25,7 +25,11 @@ esp_err_t gt911_touch_init(int8_t sda_pin, int8_t scl_pin, int8_t rst_pin, int8_
     ESP_ERROR_CHECK(i2c_master_get_bus_handle(1, &i2c_handle));
 
     esp_lcd_panel_io_i2c_config_t tp_io_config = ESP_LCD_TOUCH_IO_I2C_GT911_CONFIG();
+#if defined(CONFIG_BOARD_WAVESHARE_P4_43)
+    tp_io_config.scl_speed_hz = 400000;
+#else
     tp_io_config.scl_speed_hz = 100000;
+#endif
     ESP_LOGI(TAG, "Initialize touch IO (I2C)");
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(i2c_handle, &tp_io_config, &s_tp_io_handle));
 

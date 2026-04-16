@@ -1,13 +1,39 @@
 #pragma once
 
-/* LCD Resolution */
+#include "sdkconfig.h"
+
+/* LCD Resolution (same for both boards) */
 #define LCD_H_RES 480
 #define LCD_V_RES 800
 
-/* LCD Reset Pin */
-#define LCD_RST   -1
+#if defined(CONFIG_BOARD_WAVESHARE_P4_43)
 
-/* LCD Backlight Pin */
+/* ─── Waveshare ESP32-P4-WIFI6-Touch-LCD-4.3 ────────────────────── */
+
+/* LCD */
+#define LCD_RST            27
+#define LCD_BK_LIGHT_GPIO  26
+
+/* Touch I2C Pins */
+#define TP_I2C_SDA  7
+#define TP_I2C_SCL  8
+#define TP_RST      23
+#define TP_INT      -1
+
+/* I2S / Audio Codec Pins */
+#define I2S_MCLK_IO   13
+#define I2S_BCLK_IO   12
+#define I2S_WS_IO     10
+#define I2S_DOUT_IO    9
+#define I2S_DIN_IO    11
+#define AUDIO_PA_IO   53
+
+#else /* CONFIG_BOARD_GUITON_P4_43 (default) */
+
+/* ─── Guiton ESP32-P4 4.3" (original board) ──────────────────────── */
+
+/* LCD */
+#define LCD_RST           -1
 #define LCD_BK_LIGHT_GPIO  23
 
 /* Touch I2C Pins */
@@ -24,7 +50,9 @@
 #define I2S_DIN_IO    48   /* ES8311 DOUT -> ESP32 */
 #define AUDIO_PA_IO   11   /* Power Amplifier enable (active high) */
 
-/* SD MMC Pins */
+#endif
+
+/* SD MMC Pins (same for both boards) */
 #define SD_MMC_CLK  43
 #define SD_MMC_CMD  44
 #define SD_MMC_D0   39

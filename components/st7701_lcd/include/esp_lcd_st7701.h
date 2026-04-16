@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "sdkconfig.h"
 #include <stdint.h>
 
 #include "hal/lcd_types.h"
@@ -86,6 +87,29 @@ esp_err_t esp_lcd_new_panel_st7701(const esp_lcd_panel_io_handle_t io,
         .lcd_param_bits = 8,          \
     }
 
+#if defined(CONFIG_BOARD_WAVESHARE_P4_43)
+/* Waveshare ESP32-P4-WIFI6-Touch-LCD-4.3 timings */
+#define ST7701_480_800_PANEL_60HZ_DPI_CONFIG(px_format)  \
+    {                                                    \
+        .virtual_channel = 0,                            \
+        .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,    \
+        .dpi_clock_freq_mhz = 30,                       \
+        .pixel_format = px_format,                       \
+        .num_fbs = 1,                                    \
+        .video_timing = {                                \
+            .h_size = 480,                               \
+            .v_size = 800,                               \
+            .hsync_pulse_width = 12,                     \
+            .hsync_back_porch = 42,                      \
+            .hsync_front_porch = 42,                     \
+            .vsync_pulse_width = 8,                      \
+            .vsync_back_porch = 2,                       \
+            .vsync_front_porch = 60,                     \
+        },                                               \
+        .flags = {.use_dma2d = true,}                    \
+    }
+#else
+/* Guiton (original board) timings */
 #define ST7701_480_800_PANEL_60HZ_DPI_CONFIG(px_format)  \
     {                                                    \
         .virtual_channel = 0,                            \
@@ -105,6 +129,7 @@ esp_err_t esp_lcd_new_panel_st7701(const esp_lcd_panel_io_handle_t io,
         },                                               \
         .flags = {.use_dma2d = true,}                    \
     }
+#endif
 
 #ifdef __cplusplus
 }

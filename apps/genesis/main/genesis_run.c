@@ -954,10 +954,14 @@ void genesis_run(const char *rom_path)
     /* ── Pre-render sidebar buttons ── */
     genesis_init_sidebar_buttons();
 
-    /* Genesis 3-button pad needs X/Y as face buttons (A/C).
+    /* Genesis 6-button pad needs X/Y as face buttons.
      * MENU and VOLUME are handled by the touchscreen shoulder zones. */
     extern bool odroid_input_xy_menu_disable;
     odroid_input_xy_menu_disable = true;
+
+    /* Enable 6-button controller protocol */
+    extern int gwenesis_io_pad_6button;
+    gwenesis_io_pad_6button = 1;
 
     /* ── Create video queue and task ── */
     vidQueue = xQueueCreate(1, sizeof(uint8_t *));
@@ -974,9 +978,30 @@ void genesis_run(const char *rom_path)
     const int64_t target_frame_us = REG1_PAL ? 20000 : 16667;
     int frame_no = 0;
 
-    /* Profiling */
-    int64_t prof_cpu_acc = 0, prof_aud_acc = 0, prof_vid_acc = 0;
+    /* Profiling — per-component accumulators (microseconds).
+     *
+     * Granular breakdown of where each frame's time is spent so we can
+     * see which emulated subsystem is the bottleneck.
+     *
+     * Scanline-loop components (called up to LINES_PER_FRAME times):
+     *   prof_m68k    : Motorola 68000 CPU core  (m68k_run)
+     *   prof_z80     : Z80 sound CPU            (z80_run)
+     *   prof_sn76489 : PSG square-wave audio    (gwenesis_SN76489_run)
+     *   prof_ym2612  : FM synth audio           (ym2612_run)
+     *   prof_vdp     : VDP scanline renderer    (gwenesis_vdp_render_line,
+     *                                            only on drawn frames)
+     *
+     * Per-frame components (called once per frame):
+     *   prof_input     : gamepad read + button mapping
+     *   prof_present   : palette copy + queue framebuffer to video task
+     *   prof_aud_notify: signal audio task to mix & submit samples
+     *   prof_sleep     : vTaskDelay used to hit target FPS
+     */
+    int64_t prof_cpu_acc = 0, prof_aud_acc = 0, prof_vid_acc = 0;  /* legacy coarse */
+    int64_t prof_m68k = 0, prof_z80 = 0, prof_sn76489 = 0, prof_ym2612 = 0, prof_vdp = 0;
+    int64_t prof_input = 0, prof_present = 0, prof_aud_notify = 0, prof_sleep = 0;
     int prof_cnt = 0, prof_skip = 0;
+    int prof_draw_cnt = 0;  /* frames where VDP actually rendered */
 
     odroid_gamepad_state gp_prev;
     odroid_input_gamepad_read(&gp_prev);
@@ -984,6 +1009,8 @@ void genesis_run(const char *rom_path)
     ESP_LOGI(TAG, "Entering emulation loop (%s)", REG1_PAL ? "PAL" : "NTSC");
 
     while (!genesis_quit_flag) {
+        int64_t t_in0 = esp_timer_get_time();
+
         /* ── Input: check menu / volume (edge-triggered) ── */
         odroid_gamepad_state gp;
         odroid_input_gamepad_read(&gp);
@@ -1005,32 +1032,32 @@ void genesis_run(const char *rom_path)
             frame_no = 0;
         }
 
-        /* ── Input: map gamepad → Genesis pad buttons ── */
-        /* Genesis 3-button: Up, Down, Left, Right, A, B, C, Start */
-        /* Button enum from gwenesis_bus.h: UP=0 DOWN=1 LEFT=2 RIGHT=3 B=4 C=5 A=6 S=7 */
-        static const int btn_map[] = {
-            /* ODROID button index → Genesis PAD button */
-            -1  /* will be handled below */
-        };
+        /* ── Input: map gamepad → Genesis 6-button pad ── */
+        /* Genesis 6-button: Up Down Left Right A B C X Y Z Start Mode        */
+        /* Enum: UP=0 DOWN=1 LEFT=2 RIGHT=3 B=4 C=5 A=6 S=7 X=8 Y=9 Z=10 MODE=11 */
 
         /* Clear all buttons, then set pressed ones */
-        for (int b = 0; b <= PAD_S; b++)
+        for (int b = 0; b <= PAD_MODE; b++)
             gwenesis_io_pad_release_button(0, b);
 
-        if (gp.values[ODROID_INPUT_UP])     gwenesis_io_pad_press_button(0, PAD_UP);
-        if (gp.values[ODROID_INPUT_DOWN])   gwenesis_io_pad_press_button(0, PAD_DOWN);
-        if (gp.values[ODROID_INPUT_LEFT])   gwenesis_io_pad_press_button(0, PAD_LEFT);
-        if (gp.values[ODROID_INPUT_RIGHT])  gwenesis_io_pad_press_button(0, PAD_RIGHT);
-        if (gp.values[ODROID_INPUT_A])      gwenesis_io_pad_press_button(0, PAD_B);     /* A button → Genesis B */
-        if (gp.values[ODROID_INPUT_B])      gwenesis_io_pad_press_button(0, PAD_C);     /* B button → Genesis C */
-        if (gp.values[ODROID_INPUT_X])      gwenesis_io_pad_press_button(0, PAD_A);     /* X button → Genesis A */
-        if (gp.values[ODROID_INPUT_Y])      gwenesis_io_pad_press_button(0, PAD_A);     /* Y button → Genesis A (alt) */
-        if (gp.values[ODROID_INPUT_START])  gwenesis_io_pad_press_button(0, PAD_S);     /* Start → Genesis Start */
+        if (gp.values[ODROID_INPUT_UP])      gwenesis_io_pad_press_button(0, PAD_UP);
+        if (gp.values[ODROID_INPUT_DOWN])    gwenesis_io_pad_press_button(0, PAD_DOWN);
+        if (gp.values[ODROID_INPUT_LEFT])    gwenesis_io_pad_press_button(0, PAD_LEFT);
+        if (gp.values[ODROID_INPUT_RIGHT])   gwenesis_io_pad_press_button(0, PAD_RIGHT);
+        if (gp.values[ODROID_INPUT_A])       gwenesis_io_pad_press_button(0, PAD_B);     /* A → Genesis B */
+        if (gp.values[ODROID_INPUT_B])       gwenesis_io_pad_press_button(0, PAD_C);     /* B → Genesis C */
+        if (gp.values[ODROID_INPUT_X])       gwenesis_io_pad_press_button(0, PAD_A);     /* X → Genesis A */
+        if (gp.values[ODROID_INPUT_Y])       gwenesis_io_pad_press_button(0, PAD_X);     /* Y → Genesis X */
+        if (gp.values[ODROID_INPUT_R])       gwenesis_io_pad_press_button(0, PAD_Y);     /* R → Genesis Y */
+        if (gp.values[ODROID_INPUT_L])       gwenesis_io_pad_press_button(0, PAD_Z);     /* L → Genesis Z */
+        if (gp.values[ODROID_INPUT_START])   gwenesis_io_pad_press_button(0, PAD_S);     /* Start → Genesis Start */
+        if (gp.values[ODROID_INPUT_SELECT])  gwenesis_io_pad_press_button(0, PAD_MODE);  /* Select → Genesis Mode */
 
         gp_prev = gp;
 
         /* ── Run one Genesis frame ── */
         int64_t t0 = esp_timer_get_time();
+        prof_input += (t0 - t_in0);
 
         bool drawFrame = (frame_counter % frameskip) == 0;
 
@@ -1056,18 +1083,31 @@ void genesis_run(const char *rom_path)
         while (scan_line < lines_per_frame) {
             system_clock += VDP_CYCLES_PER_LINE;
 
+            /* Per-scanline component timing. `ts` is advanced after each
+             * call so every component's delta is just one esp_timer read. */
+            int64_t ts = esp_timer_get_time();
+            int64_t tn;
+
             m68k_run(system_clock);
+            tn = esp_timer_get_time(); prof_m68k += (tn - ts); ts = tn;
+
             z80_run(system_clock);
+            tn = esp_timer_get_time(); prof_z80 += (tn - ts); ts = tn;
 
             /* Audio — line-accurate mode */
             if (GWENESIS_AUDIO_ACCURATE == 0) {
                 gwenesis_SN76489_run(system_clock);
+                tn = esp_timer_get_time(); prof_sn76489 += (tn - ts); ts = tn;
+
                 ym2612_run(system_clock);
+                tn = esp_timer_get_time(); prof_ym2612 += (tn - ts); ts = tn;
             }
 
             /* Video */
-            if (drawFrame && scan_line < (int)screen_height)
+            if (drawFrame && scan_line < (int)screen_height) {
                 gwenesis_vdp_render_line(scan_line);
+                tn = esp_timer_get_time(); prof_vdp += (tn - ts); ts = tn;
+            }
 
             /* H-interrupt counter */
             if ((scan_line == 0) || (scan_line > (int)screen_height)) {
@@ -1121,16 +1161,19 @@ void genesis_run(const char *rom_path)
             /* Swap framebuffer */
             gen_fb_write ^= 1;
             gwenesis_vdp_set_buffer(gen_fb[gen_fb_write]);
+            prof_draw_cnt++;
         }
 
         int64_t t2 = esp_timer_get_time();
+        prof_present += (t2 - t1);
 
         /* ── Signal audio task ── */
         xTaskNotifyGive(audioTaskHandle);
 
         int64_t t3 = esp_timer_get_time();
+        prof_aud_notify += (t3 - t2);
 
-        /* Profiling accumulation */
+        /* Profiling accumulation (legacy coarse buckets) */
         prof_cpu_acc += (t1 - t0);
         prof_vid_acc += (t2 - t1);
         prof_aud_acc += (t3 - t2);
@@ -1144,25 +1187,44 @@ void genesis_run(const char *rom_path)
         int64_t elapsed = t3 - frame_timer;
         frame_timer = t3;
 
+        int64_t t_sleep0 = t3;
         if (elapsed < target_frame_us) {
             int sleep_us = (int)(target_frame_us - elapsed);
             if (sleep_us > 500)
                 vTaskDelay(pdMS_TO_TICKS(sleep_us / 1000));
         }
+        prof_sleep += (esp_timer_get_time() - t_sleep0);
 
         /* ── FPS log (every ~2 seconds) ── */
         int64_t now = esp_timer_get_time();
         if (now - fps_timer > 2000000) {
             int fps = (int)(frame_no * 1000000LL / (now - fps_timer));
-            printf("GENESIS PROF (%d frames, %d skip): CPU=%.1fms  VID=%.1fms  AUD=%.1fms  total=%.1fms  FPS=%d\n",
-                   prof_cnt, prof_skip,
-                   prof_cpu_acc / (prof_cnt * 1000.0f),
-                   prof_vid_acc / (prof_cnt * 1000.0f),
-                   prof_aud_acc / (prof_cnt * 1000.0f),
-                   (prof_cpu_acc + prof_vid_acc + prof_aud_acc) / (prof_cnt * 1000.0f),
-                   fps);
+            const float inv_cnt_ms = (prof_cnt > 0) ? (1.0f / (prof_cnt * 1000.0f)) : 0.0f;
+            /* VDP runs only on drawn frames — normalize by draw count so
+             * the number reflects "ms per rendered frame", not per tick. */
+            const float inv_draw_ms = (prof_draw_cnt > 0) ? (1.0f / (prof_draw_cnt * 1000.0f)) : 0.0f;
+
+            int64_t total_tracked = prof_m68k + prof_z80 + prof_sn76489 + prof_ym2612
+                                  + prof_vdp + prof_input + prof_present + prof_aud_notify;
+
+            printf("GENESIS PROF (%d fr, %d skip, %d drawn, FPS=%d)\n",
+                   prof_cnt, prof_skip, prof_draw_cnt, fps);
+            printf("  CPU:   m68k=%.2fms  z80=%.2fms\n",
+                   prof_m68k * inv_cnt_ms, prof_z80 * inv_cnt_ms);
+            printf("  AUDIO: sn76489=%.2fms  ym2612=%.2fms  notify=%.2fms\n",
+                   prof_sn76489 * inv_cnt_ms, prof_ym2612 * inv_cnt_ms,
+                   prof_aud_notify * inv_cnt_ms);
+            printf("  VIDEO: vdp=%.2fms/drawn  present=%.2fms\n",
+                   prof_vdp * inv_draw_ms, prof_present * inv_cnt_ms);
+            printf("  MISC:  input=%.2fms  sleep=%.2fms  tracked=%.2fms  coarse(CPU+VID+AUD)=%.2fms\n",
+                   prof_input * inv_cnt_ms, prof_sleep * inv_cnt_ms,
+                   total_tracked * inv_cnt_ms,
+                   (prof_cpu_acc + prof_vid_acc + prof_aud_acc) * inv_cnt_ms);
+
             prof_cpu_acc = prof_vid_acc = prof_aud_acc = 0;
-            prof_cnt = prof_skip = 0;
+            prof_m68k = prof_z80 = prof_sn76489 = prof_ym2612 = prof_vdp = 0;
+            prof_input = prof_present = prof_aud_notify = prof_sleep = 0;
+            prof_cnt = prof_skip = prof_draw_cnt = 0;
             frame_no = 0;
             fps_timer = now;
         }

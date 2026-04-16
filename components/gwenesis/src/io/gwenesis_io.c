@@ -21,8 +21,15 @@ __license__ = "GPLv3"
 #include <string.h>
 #include "gwenesis_io.h"
 #include "gwenesis_savestate.h"
+#include "m68k.h"
 
 unsigned char button_state[3]= {0xff,0xff,0xff};
+
+/* 6-button pad state */
+int gwenesis_io_pad_6button = 0;
+static unsigned char button_state_extra[3] = {0xff, 0xff, 0xff}; /* X,Y,Z,Mode (active low) */
+static int th_counter[3] = {0, 0, 0};          /* TH transition counter (0-7) */
+static int th_last_cycle[3] = {0, 0, 0};       /* m68k cycle at last TH transition */
 
 /* Button mapping 
     7 6 5 4 3 2 1 0
@@ -135,39 +142,75 @@ unsigned char io_reg[16] = {GWENESIS_IO_VERSION, /* 0x1 Version */
 
 void gwenesis_io_pad_release_button(int pad, int button)
 {
-    button_state[pad] |= (1 << button);
+    if (button < 8)
+        button_state[pad] |= (1 << button);
+    else
+        button_state_extra[pad] |= (1 << (button - 8));
 }
 
 void gwenesis_io_pad_press_button(int pad, int button)
 {
-    button_state[pad] &= ~(1 << button);
+    if (button < 8)
+        button_state[pad] &= ~(1 << button);
+    else
+        button_state_extra[pad] &= ~(1 << (button - 8));
 }
 
 static inline void gwenesis_io_pad_write(int pad, int value)
 {
     unsigned char mask = io_reg[pad + 4];
+    unsigned char old_state = gwenesis_io_pad_state[pad];
 
-     gwenesis_io_pad_state[pad] &= ~mask;
+    gwenesis_io_pad_state[pad] &= ~mask;
     gwenesis_io_pad_state[pad] |= value & mask;
- 
+
+    /* 6-button protocol: count TH (bit 6) transitions */
+    if (gwenesis_io_pad_6button) {
+        if ((gwenesis_io_pad_state[pad] ^ old_state) & 0x40) {
+            th_counter[pad]++;
+            if (th_counter[pad] >= 8)
+                th_counter[pad] = 0;
+            th_last_cycle[pad] = m68k_cycles_master();
+        }
+    }
 }
 
-static inline  unsigned char gwenesis_io_pad_read(int pad)
+static inline unsigned char gwenesis_io_pad_read(int pad)
 {
     unsigned char value;
- 
+
     /* get host button */
     gwenesis_io_get_buttons();
+
+    /* 6-button timeout: reset counter if no TH transition for ~1.5ms
+     * (80000 master clock cycles at 53.69 MHz) */
+    if (gwenesis_io_pad_6button && th_counter[pad] > 0) {
+        int elapsed = m68k_cycles_master() - th_last_cycle[pad];
+        if (elapsed < 0 || elapsed > 80000)
+            th_counter[pad] = 0;
+    }
 
     value = gwenesis_io_pad_state[pad] & 0x40;
     value |= 0x3f;
 
-    if (value & 0x40)
-    {
+    if (value & 0x40) {
+        /* TH = 1 */
+        if (gwenesis_io_pad_6button && th_counter[pad] == 6) {
+            /* Cycle 7: C B Mode X Y Z */
+            return 0x40 | (button_state[pad] & 0x30)
+                        | (button_state_extra[pad] & 0x0F);
+        }
         value &= (button_state[pad] & 0x3f);
-    }
-    else
-    {
+    } else {
+        /* TH = 0 */
+        if (gwenesis_io_pad_6button && th_counter[pad] == 5) {
+            /* Cycle 6: Start A 0 0 0 0 */
+            return ((button_state[pad] >> 2) & 0x30);
+        }
+        if (gwenesis_io_pad_6button && th_counter[pad] == 7) {
+            /* Cycle 8: Start A 1 1 1 1 */
+            return ((button_state[pad] >> 2) & 0x30) | 0x0F;
+        }
         value &= ((button_state[pad] & 3) | ((button_state[pad] >> 2) & 0x30));
     }
     return value;
@@ -229,6 +272,9 @@ void gwenesis_io_save_state() {
     saveGwenesisStateSetBuffer(state, "button_state", button_state, sizeof(button_state));
     saveGwenesisStateSetBuffer(state, "gwenesis_io_pad_state", gwenesis_io_pad_state, sizeof(gwenesis_io_pad_state));
     saveGwenesisStateSetBuffer(state, "io_reg", io_reg, sizeof(io_reg));
+    saveGwenesisStateSetBuffer(state, "btn_state_extra", button_state_extra, sizeof(button_state_extra));
+    saveGwenesisStateSetBuffer(state, "th_counter", th_counter, sizeof(th_counter));
+    saveGwenesisStateSet(state, "pad_6button", gwenesis_io_pad_6button);
 }
 
 void gwenesis_io_load_state() {
@@ -236,4 +282,7 @@ void gwenesis_io_load_state() {
     saveGwenesisStateGetBuffer(state, "button_state", button_state, sizeof(button_state));
     saveGwenesisStateGetBuffer(state, "gwenesis_io_pad_state", gwenesis_io_pad_state, sizeof(gwenesis_io_pad_state));
     saveGwenesisStateGetBuffer(state, "io_reg", io_reg, sizeof(io_reg));
+    saveGwenesisStateGetBuffer(state, "btn_state_extra", button_state_extra, sizeof(button_state_extra));
+    saveGwenesisStateGetBuffer(state, "th_counter", th_counter, sizeof(th_counter));
+    gwenesis_io_pad_6button = saveGwenesisStateGet(state, "pad_6button");
 }

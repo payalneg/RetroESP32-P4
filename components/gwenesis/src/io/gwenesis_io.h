@@ -21,6 +21,9 @@ __license__ = "GPLv3"
 
 #pragma once
 
+/* Set to 1 to enable 6-button pad protocol (X, Y, Z, Mode) */
+extern int gwenesis_io_pad_6button;
+
 void gwenesis_io_pad_press_button(int pad, int button);
 void gwenesis_io_pad_release_button(int pad, int button);
 

@@ -80,7 +80,12 @@ enum gwenesis_bus_pad_button
     PAD_B,
     PAD_C,
     PAD_A,
-    PAD_S
+    PAD_S,
+    /* 6-button pad extensions */
+    PAD_X,
+    PAD_Y,
+    PAD_Z,
+    PAD_MODE
 };
 
 extern unsigned char *ZRAM;
