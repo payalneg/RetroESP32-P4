@@ -54,6 +54,8 @@ static const char *TAG = "GENESIS_RUN";
 #endif
 
 static void genesis_blit_sidebar_buttons(void);
+static void genesis_update_fps_overlay(int fps);
+static void genesis_update_bat_overlay(int percent);
 #define TARGET_FPS        60
 
 /* Audio buffer length — max of NTSC/PAL */
@@ -127,6 +129,10 @@ static TaskHandle_t  videoTaskHandle;
 static TaskHandle_t  audioTaskHandle;
 #define AUD_QUEUE_DEPTH 2
 static int16_t *audio_dma_buf[AUD_QUEUE_DEPTH] = { NULL, NULL };
+
+/* Current FPS shared between main loop (writer) and video task (reader).
+ * volatile int is fine — torn reads at most show a stale integer. */
+static volatile int   g_current_fps = 0;
 
 /* Frame skip — start conservative, can be tuned */
 static int frameskip  = 2;    /* render 1 of every N frames */
@@ -243,6 +249,23 @@ static const uint8_t font5x5[][5] = {
     /* Z */ {0x1F,0x02,0x04,0x08,0x1F},
 };
 
+/* Separate 5×5 digit glyphs (0-9) */
+static const uint8_t digit5x5[10][5] = {
+    /* 0 */ {0x0E,0x13,0x15,0x19,0x0E},
+    /* 1 */ {0x04,0x0C,0x04,0x04,0x0E},
+    /* 2 */ {0x1E,0x01,0x0E,0x10,0x1F},
+    /* 3 */ {0x1E,0x01,0x0E,0x01,0x1E},
+    /* 4 */ {0x02,0x06,0x0A,0x1F,0x02},
+    /* 5 */ {0x1F,0x10,0x1E,0x01,0x1E},
+    /* 6 */ {0x0E,0x10,0x1E,0x11,0x0E},
+    /* 7 */ {0x1F,0x01,0x02,0x04,0x04},
+    /* 8 */ {0x0E,0x11,0x0E,0x11,0x0E},
+    /* 9 */ {0x0E,0x11,0x0F,0x01,0x0E},
+};
+
+/* Single-glyph symbol: '%' */
+static const uint8_t pct_glyph5x5[5] = {0x11, 0x02, 0x04, 0x08, 0x11};
+
 #define DCOL_BLACK  0x0000
 #define DCOL_WHITE  0xFFFF
 #define DCOL_GREEN  0x07E0
@@ -251,13 +274,15 @@ static const uint8_t font5x5[][5] = {
 
 static void menu_draw_char(uint16_t *fb, int stride, int cx, int cy, int h, char ch, uint16_t color)
 {
-    int idx = -1;
-    if (ch >= 'A' && ch <= 'Z') idx = ch - 'A';
-    else if (ch >= 'a' && ch <= 'z') idx = ch - 'a';
-    if (idx < 0) return;
+    const uint8_t *glyph = NULL;
+    if (ch >= 'A' && ch <= 'Z') glyph = font5x5[ch - 'A'];
+    else if (ch >= 'a' && ch <= 'z') glyph = font5x5[ch - 'a'];
+    else if (ch >= '0' && ch <= '9') glyph = digit5x5[ch - '0'];
+    else if (ch == '%') glyph = pct_glyph5x5;
+    if (!glyph) return;
     for (int row = 0; row < 5; row++)
         for (int col = 0; col < 5; col++)
-            if (font5x5[idx][row] & (0x10 >> col))
+            if (glyph[row] & (0x10 >> col))
                 if ((cy + row) < h && (cx + col) < stride)
                     fb[(cy + row) * stride + (cx + col)] = color;
 }
@@ -323,6 +348,15 @@ static void genesis_video_task(void *arg)
         if (sidebar_countdown > 0) {
             genesis_blit_sidebar_buttons();
             sidebar_countdown--;
+        }
+
+        /* HUD — FPS top-left, battery top-right (landscape).
+         * Re-render only on value change; blit every frame (small, cheap). */
+        genesis_update_fps_overlay(g_current_fps);
+        {
+            odroid_battery_state bat;
+            odroid_input_battery_level_read(&bat);
+            genesis_update_bat_overlay(bat.percentage);
         }
 
         xQueueReceive(vidQueue, &frame, portMAX_DELAY);
@@ -666,21 +700,99 @@ static bool genesis_show_menu(void)
     }
 }
 
-/* ─── Sidebar button labels ───────────────────────────────────── */
+/* ─── Sidebar button labels + dynamic HUD overlays ────────────────
+ *
+ * LCD portrait: 480w × 800h. Held landscape with portrait-top on LEFT:
+ *   landscape_x = portrait_y            (small portrait_y → landscape LEFT)
+ *   landscape_y = 479 − portrait_x      (small portrait_x → landscape BOTTOM)
+ *
+ * Genesis game area in landscape: 640×448 centered, leaving
+ *   LEFT  sidebar = portrait y  0..79
+ *   RIGHT sidebar = portrait y 720..799
+ * and thin horizontal strips (portrait x 0..15 / 464..479) which become
+ * landscape BOTTOM / TOP — we place FPS/battery near those using large
+ * portrait_x so they appear at the TOP in landscape view.
+ */
 static uint16_t *s_sidebar_buf[2] = { NULL, NULL };
 static const struct { const char *text; int px, py, pw, ph; } s_sidebar_btns[] = {
-    { "MENU", 200, 2,   80, 76 },   /* left sidebar: portrait y 0-79 (80px for 640-wide output) */
-    { "VOL",  200, 722, 80, 76 },   /* right sidebar: portrait y 720-799 */
+    { "MENU", 200, 2,   80, 76 },   /* landscape middle-LEFT */
+    { "VOL",  200, 722, 80, 76 },   /* landscape middle-RIGHT */
 };
 
-static void genesis_init_sidebar_buttons(void)
+/* Dynamic HUD overlays: FPS top-LEFT, BAT top-RIGHT in landscape.
+ *   HUD_PW = portrait_x span = landscape HEIGHT of box
+ *   HUD_PH = portrait_y span = landscape WIDTH  of box
+ * scale=2, gap=1 → 4 chars "100%" = 4*10+3 = 43 px landscape width,
+ * fits in HUD_PH=50 with margin. */
+static uint16_t *s_fps_buf = NULL;
+static uint16_t *s_bat_buf = NULL;
+#define HUD_PW  20
+#define HUD_PH  50
+static const int s_fps_px = 455, s_fps_py = 15;    /* top-LEFT  landscape */
+static const int s_bat_px = 455, s_bat_py = 735;   /* top-RIGHT landscape */
+static int s_last_fps_shown = -1;
+static int s_last_bat_shown = -1;
+
+/* Render a null-terminated string into a portrait-mode buffer so the
+ * glyphs read upright when the device is held landscape. Supports A-Z
+ * and 0-9 (space skipped, others ignored). */
+static void genesis_render_overlay_text(uint16_t *buf, int pw, int ph,
+                                        const char *s, int scale)
 {
-    enum { SC = 3 };
-    enum { CW = 5 * SC, CH = 5 * SC, GAP = SC };
+    const int CW  = 5 * scale;
+    const int CH  = 5 * scale;
+    const int GAP = scale;
     const uint16_t COL_BG  = 0x18E3;
     const uint16_t COL_BRD = 0x6B4D;
     const uint16_t COL_TXT = 0xFFFF;
 
+    for (int i = 0; i < pw * ph; i++) buf[i] = COL_BG;
+
+    /* 2-pixel border */
+    for (int t = 0; t < 2; t++) {
+        for (int x = 0; x < pw; x++) {
+            buf[t * pw + x] = COL_BRD;
+            buf[(ph - 1 - t) * pw + x] = COL_BRD;
+        }
+        for (int y = 0; y < ph; y++) {
+            buf[y * pw + t] = COL_BRD;
+            buf[y * pw + pw - 1 - t] = COL_BRD;
+        }
+    }
+
+    int nch = strlen(s);
+    int txt_pw = CH;
+    int txt_ph = nch * (CW + GAP) - GAP;
+    int ox = (pw - txt_pw) / 2;
+    int oy = (ph - txt_ph) / 2;
+    int glyph_top_x = ox + txt_pw - 1;
+
+    for (int ci = 0; ci < nch; ci++) {
+        const uint8_t *glyph = NULL;
+        char ch = s[ci];
+        if (ch >= 'A' && ch <= 'Z') glyph = font5x5[ch - 'A'];
+        else if (ch >= 'a' && ch <= 'z') glyph = font5x5[ch - 'a'];
+        else if (ch >= '0' && ch <= '9') glyph = digit5x5[ch - '0'];
+        else if (ch == '%') glyph = pct_glyph5x5;
+
+        int char_by = oy + ci * (CW + GAP);
+        if (!glyph) continue;
+
+        for (int fr = 0; fr < 5; fr++)
+            for (int fc = 0; fc < 5; fc++)
+                if (glyph[fr] & (0x10 >> fc))
+                    for (int sr = 0; sr < scale; sr++)
+                        for (int sc = 0; sc < scale; sc++) {
+                            int bx = glyph_top_x - (fr * scale + sr);
+                            int by = char_by + fc * scale + sc;
+                            if (bx >= 0 && bx < pw && by >= 0 && by < ph)
+                                buf[by * pw + bx] = COL_TXT;
+                        }
+    }
+}
+
+static void genesis_init_sidebar_buttons(void)
+{
     for (int b = 0; b < 2; b++) {
         const int pw = s_sidebar_btns[b].pw, ph = s_sidebar_btns[b].ph;
 
@@ -689,52 +801,22 @@ static void genesis_init_sidebar_buttons(void)
             MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
         if (!s_sidebar_buf[b]) { ESP_LOGE(TAG, "Sidebar buf alloc failed b=%d", b); continue; }
 
-        uint16_t *buf = s_sidebar_buf[b];
-
-        for (int i = 0; i < pw * ph; i++) buf[i] = COL_BG;
-
-        /* 2-pixel border */
-        for (int t = 0; t < 2; t++) {
-            for (int x = 0; x < pw; x++) {
-                buf[t * pw + x] = COL_BRD;
-                buf[(ph - 1 - t) * pw + x] = COL_BRD;
-            }
-            for (int y = 0; y < ph; y++) {
-                buf[y * pw + t] = COL_BRD;
-                buf[y * pw + pw - 1 - t] = COL_BRD;
-            }
-        }
-
-        /* Render upright text */
-        const char *s = s_sidebar_btns[b].text;
-        int nch = strlen(s);
-        int txt_pw = CH;
-        int txt_ph = nch * (CW + GAP) - GAP;
-        int ox = (pw - txt_pw) / 2;
-        int oy = (ph - txt_ph) / 2;
-        int glyph_top_x = ox + txt_pw - 1;
-
-        for (int ci = 0; ci < nch; ci++) {
-            int idx = -1;
-            char ch = s[ci];
-            if (ch >= 'A' && ch <= 'Z') idx = ch - 'A';
-            else if (ch >= 'a' && ch <= 'z') idx = ch - 'a';
-            if (idx < 0) continue;
-
-            int char_by = oy + ci * (CW + GAP);
-
-            for (int fr = 0; fr < 5; fr++)
-                for (int fc = 0; fc < 5; fc++)
-                    if (font5x5[idx][fr] & (0x10 >> fc))
-                        for (int sr = 0; sr < SC; sr++)
-                            for (int sc = 0; sc < SC; sc++) {
-                                int bx = glyph_top_x - (fr * SC + sr);
-                                int by = char_by + fc * SC + sc;
-                                if (bx >= 0 && bx < pw && by >= 0 && by < ph)
-                                    buf[by * pw + bx] = COL_TXT;
-                            }
-        }
+        genesis_render_overlay_text(s_sidebar_buf[b], pw, ph,
+                                    s_sidebar_btns[b].text, 3);
     }
+
+    /* HUD overlay buffers — rendered lazily in video task when values change */
+    s_fps_buf = (uint16_t *)heap_caps_aligned_calloc(
+        64, HUD_PW * HUD_PH, sizeof(uint16_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+    s_bat_buf = (uint16_t *)heap_caps_aligned_calloc(
+        64, HUD_PW * HUD_PH, sizeof(uint16_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+    if (!s_fps_buf || !s_bat_buf) {
+        ESP_LOGE(TAG, "HUD buf alloc failed (fps=%p bat=%p)", s_fps_buf, s_bat_buf);
+    }
+    s_last_fps_shown = -1;
+    s_last_bat_shown = -1;
 }
 
 static void genesis_blit_sidebar_buttons(void)
@@ -746,6 +828,36 @@ static void genesis_blit_sidebar_buttons(void)
             (uint16_t)s_sidebar_btns[b].pw, (uint16_t)s_sidebar_btns[b].ph,
             s_sidebar_buf[b]);
     }
+}
+
+/* Update FPS overlay — re-render buffer only when value changes,
+ * blit happens unconditionally in the caller. */
+static void genesis_update_fps_overlay(int fps)
+{
+    if (!s_fps_buf) return;
+    if (fps < 0) fps = 0; else if (fps > 999) fps = 999;
+    if (fps != s_last_fps_shown) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%d", fps);
+        genesis_render_overlay_text(s_fps_buf, HUD_PW, HUD_PH, buf, 2);
+        s_last_fps_shown = fps;
+    }
+    st7701_lcd_draw_to_fb((uint16_t)s_fps_px, (uint16_t)s_fps_py,
+                          HUD_PW, HUD_PH, s_fps_buf);
+}
+
+static void genesis_update_bat_overlay(int percent)
+{
+    if (!s_bat_buf) return;
+    if (percent < 0) percent = 0; else if (percent > 999) percent = 999;
+    if (percent != s_last_bat_shown) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%d%%", percent);
+        genesis_render_overlay_text(s_bat_buf, HUD_PW, HUD_PH, buf, 2);
+        s_last_bat_shown = percent;
+    }
+    st7701_lcd_draw_to_fb((uint16_t)s_bat_px, (uint16_t)s_bat_py,
+                          HUD_PW, HUD_PH, s_bat_buf);
 }
 
 /* ─── Memory allocation (replaces shared_memory / box-emu) ──────── */
@@ -1199,6 +1311,7 @@ void genesis_run(const char *rom_path)
         int64_t now = esp_timer_get_time();
         if (now - fps_timer > 2000000) {
             int fps = (int)(frame_no * 1000000LL / (now - fps_timer));
+            g_current_fps = fps;
             const float inv_cnt_ms = (prof_cnt > 0) ? (1.0f / (prof_cnt * 1000.0f)) : 0.0f;
             /* VDP runs only on drawn frames — normalize by draw count so
              * the number reflects "ms per rendered frame", not per tick. */
@@ -1265,6 +1378,8 @@ cleanup:
     for (int b = 0; b < 2; b++) {
         if (s_sidebar_buf[b]) { heap_caps_free(s_sidebar_buf[b]); s_sidebar_buf[b] = NULL; }
     }
+    if (s_fps_buf) { heap_caps_free(s_fps_buf); s_fps_buf = NULL; }
+    if (s_bat_buf) { heap_caps_free(s_bat_buf); s_bat_buf = NULL; }
     if (ROM_DATA) { heap_caps_free(ROM_DATA); ROM_DATA = NULL; }
 
     genesis_free_core();
