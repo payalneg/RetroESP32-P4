@@ -12,3 +12,20 @@ entries:
 
     # SN76489 PSG synth (1.6 KB) — smaller, same argument as YM2612.
     gwenesis_sn76489 (noflash)
+
+    # Z80 emulator core (~73 KB) — called every scanline via z80_run.
+    # Largest contributor to per-scanline dispatch overhead after m68k.
+    Z80 (noflash)
+
+    # Z80 instruction glue (~2 KB) — thin wrapper around Z80 core.
+    z80inst (noflash)
+
+    # VDP graphics/sprite renderer (~10 KB) — per-scanline render hot path.
+    gwenesis_vdp_gfx (noflash)
+
+    # VDP register/memory access (~5 KB) — per-scanline register writes.
+    gwenesis_vdp_mem (noflash)
+
+    # Gwenesis 68k ↔ VDP/YM/Z80 bus (~6 KB) — hit on every bus access
+    # from m68k and z80 (the handlers themselves stay in flash).
+    gwenesis_bus (noflash)
