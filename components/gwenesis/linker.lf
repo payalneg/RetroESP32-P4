@@ -1,0 +1,14 @@
+[mapping:gwenesis]
+archive: libgwenesis.a
+entries:
+    # m68k opcode jump table (245 KB rodata, hit ~600K times/frame)
+    # moved to internal SRAM to avoid flash XIP cache misses.
+    # Note: m68k handler code itself stays in flash (too big for SRAM).
+    m68kcpu:m68ki_instruction_jump_table (noflash_data)
+
+    # YM2612 FM synth (15 KB) — inner sample-gen loop runs ~12K
+    # times/frame. SRAM placement saves ~1-2 ms of synth time.
+    ym2612 (noflash)
+
+    # SN76489 PSG synth (1.6 KB) — smaller, same argument as YM2612.
+    gwenesis_sn76489 (noflash)

@@ -15,6 +15,7 @@ idf_component_register(
         "src/savestate"
         "src/sound"
         "src/vdp"
+    LDFRAGMENTS "linker.lf"
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -O3 -Wno-unused-const-variable -Wno-unused-value -Wno-char-subscripts -Wno-implicit-fallthrough -Wno-unused-function -Wno-unused-variable)

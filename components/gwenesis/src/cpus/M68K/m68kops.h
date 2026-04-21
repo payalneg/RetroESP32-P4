@@ -23688,7 +23688,8 @@ typedef struct
   unsigned char cycles;         /* cycles each cpu type takes */
 } opcode_handler_struct;
 
-/* opcode handler jump table */
+/* opcode handler jump table. Placed in SRAM via linker.lf (gwenesis
+ * component) to avoid flash XIP cache misses on every m68k dispatch. */
 static void  (*m68ki_instruction_jump_table[0x10000])(void);
 
 /* Opcode handler table */
