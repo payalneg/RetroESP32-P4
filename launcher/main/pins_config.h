@@ -63,9 +63,9 @@
 #define GP_GPIO_DOWN    50
 #define GP_GPIO_LEFT    49
 #define GP_GPIO_RIGHT   35
-#define GP_GPIO_GEN_A   34   /* → ODROID_INPUT_X → PAD_A */
-#define GP_GPIO_GEN_B   32   /* → ODROID_INPUT_A → PAD_B */
-#define GP_GPIO_GEN_C   28   /* → ODROID_INPUT_B → PAD_C */
+#define GP_GPIO_GEN_A   34   /* → ODROID_INPUT_A → PAD_A */
+#define GP_GPIO_GEN_B   32   /* → ODROID_INPUT_B → PAD_B */
+#define GP_GPIO_GEN_C   28   /* → ODROID_INPUT_X → PAD_C */
 #define GP_GPIO_GEN_X   33   /* → ODROID_INPUT_Y → PAD_X */
 #define GP_GPIO_GEN_Y   31   /* → ODROID_INPUT_R → PAD_Y */
 #define GP_GPIO_GEN_Z   30   /* → ODROID_INPUT_L → PAD_Z */

@@ -23,17 +23,18 @@ $flash_map = @(
     @{ Offset = "0x8000";   File = "partition-table.bin";  Desc = "Partition Table" },
     @{ Offset = "0xD000";   File = "ota_data_initial.bin"; Desc = "OTA Data (boot factory)" },
     @{ Offset = "0x10000";  File = "launcher.bin";         Desc = "Launcher (factory)" },
-    @{ Offset = "0x0C0000"; File = "nes_app.bin";          Desc = "NES (ota_0)" },
-    @{ Offset = "0x160000"; File = "gb_app.bin";           Desc = "GB/GBC (ota_1)" },
-    @{ Offset = "0x200000"; File = "sms_app.bin";          Desc = "SMS/GG/COL (ota_2)" },
-    @{ Offset = "0x350000"; File = "spectrum_app.bin";     Desc = "ZX Spectrum (ota_3)" },
-    @{ Offset = "0x410000"; File = "stella_app.bin";       Desc = "Stella (ota_4)" },
-    @{ Offset = "0x550000"; File = "prosystem_app.bin";    Desc = "ProSystem (ota_5)" },
-    @{ Offset = "0x5F0000"; File = "handy_app.bin";        Desc = "Handy (ota_6)" },
-    @{ Offset = "0x690000"; File = "pce_app.bin";          Desc = "PC Engine (ota_7)" },
-    @{ Offset = "0x740000"; File = "atari800_app.bin";     Desc = "Atari 800 (ota_8)" },
-    @{ Offset = "0x8C0000"; File = "snes_app.bin";         Desc = "SNES (ota_10)" },
-    @{ Offset = "0x9B0000"; File = "genesis_app.bin";      Desc = "Genesis (ota_11)" }
+    @{ Offset = "0x190000"; File = "c6_fw.bin";            Desc = "C6 WiFi firmware" },
+    @{ Offset = "0x300000"; File = "nes_app.bin";          Desc = "NES (ota_0)" },
+    @{ Offset = "0x3A0000"; File = "gb_app.bin";           Desc = "GB/GBC (ota_1)" },
+    @{ Offset = "0x440000"; File = "sms_app.bin";          Desc = "SMS/GG/COL (ota_2)" },
+    @{ Offset = "0x590000"; File = "spectrum_app.bin";     Desc = "ZX Spectrum (ota_3)" },
+    @{ Offset = "0x650000"; File = "stella_app.bin";       Desc = "Stella (ota_4)" },
+    @{ Offset = "0x790000"; File = "prosystem_app.bin";    Desc = "ProSystem (ota_5)" },
+    @{ Offset = "0x830000"; File = "handy_app.bin";        Desc = "Handy (ota_6)" },
+    @{ Offset = "0x8D0000"; File = "pce_app.bin";          Desc = "PC Engine (ota_7)" },
+    @{ Offset = "0x980000"; File = "atari800_app.bin";     Desc = "Atari 800 (ota_8)" },
+    @{ Offset = "0xB00000"; File = "snes_app.bin";         Desc = "SNES (ota_10)" },
+    @{ Offset = "0xBF0000"; File = "genesis_app.bin";      Desc = "Genesis (ota_11)" }
 )
 
 # Build the esptool command arguments
@@ -46,8 +47,11 @@ $args_list = @(
     "write_flash",
     "--flash_mode", "dio",
     "--flash_size", "16MB",
-    "--flash_freq", "80m"
+    "--flash_freq", "80m",
+    "--force"
 )
+# --force disables esptool's per-file chip-id check so that the C6 slave
+# firmware (c6_fw.bin) can be written into its data partition on the P4.
 
 $missing = @()
 foreach ($entry in $flash_map) {

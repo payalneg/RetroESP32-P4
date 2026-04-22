@@ -7,6 +7,46 @@
 //{#pragma region Odroid
   static odroid_gamepad_state gamepad;
   odroid_battery_state battery_state;
+
+  /*
+   * Launcher-local remap: shift Genesis-6 physical labels (A/B/C/X/Y/Z)
+   * so that pressing the physical button with label N feels like "menu N".
+   * This is only applied inside the launcher UI; emulators keep the
+   * shared GPIO→Odroid mapping intact, so e.g. Genesis PAD_A/B/C chains
+   * are not disturbed.
+   *
+   * GPIO chain from components/odroid/odroid_input.c:
+   *   physical A → ODROID_X     physical X → ODROID_Y
+   *   physical B → ODROID_A     physical Y → ODROID_R
+   *   physical C → ODROID_B     physical Z → ODROID_L
+   *
+   * USB HID controllers already report A=A, B=B, etc., and after this
+   * remap a USB "A" press would be misread as a physical-B press. The
+   * launcher is primarily driven by the on-device buttons, so that
+   * trade-off is accepted.
+   */
+  static inline void launcher_remap_pad(odroid_gamepad_state *s) {
+      int gen_A = s->values[ODROID_INPUT_X];
+      int gen_B = s->values[ODROID_INPUT_A];
+      int gen_C = s->values[ODROID_INPUT_B];
+      int gen_X = s->values[ODROID_INPUT_Y];
+      int gen_Y = s->values[ODROID_INPUT_R];
+      int gen_Z = s->values[ODROID_INPUT_L];
+      s->values[ODROID_INPUT_A] = gen_A;
+      s->values[ODROID_INPUT_B] = gen_B;
+      s->values[ODROID_INPUT_X] = gen_Z;
+      s->values[ODROID_INPUT_Y] = gen_Y;
+      s->values[ODROID_INPUT_L] = gen_C;
+      s->values[ODROID_INPUT_R] = gen_X;
+  }
+
+  static inline void launcher_read_pad(odroid_gamepad_state *s) {
+      odroid_input_gamepad_read(s);
+      launcher_remap_pad(s);
+  }
+
+  /* After this point all launcher code calls the wrapper automatically. */
+  #define odroid_input_gamepad_read(s) launcher_read_pad(s)
 //}#pragma endregion Odroid
 
 
@@ -782,6 +822,18 @@
     draw_text(x,y,(char *)"BRIGHTNESS",false, SETTING == 2 ? true : false, false);
 
     draw_brightness();
+
+    y+=42;
+    draw_mask(x,y-1,400,38);
+    /* Show current upload URL next to the row when WiFi is up. */
+    if (wifi_manager_is_connected() && http_upload_is_running()) {
+      char ip[20]; wifi_manager_get_ip(ip, sizeof(ip));
+      char label[64];
+      snprintf(label, sizeof(label), "WIFI UPLOAD  http://%s/", ip);
+      draw_text(x, y, label, false, SETTING == 3 ? true : false, false);
+    } else {
+      draw_text(x, y, (char *)"WIFI UPLOAD", false, SETTING == 3 ? true : false, false);
+    }
 
     display_flush();
   }
@@ -2670,6 +2722,481 @@
 
 //}#pragma endregion Search
 
+//{#pragma region WiFi
+  /*
+   * Gamepad-only WiFi UI: status / scan / password entry / upload.
+   * Nothing here uses the touch screen — every control is reachable with
+   * the Dpad + A/B/X/Y/Start. All painting is done with the same draw_text,
+   * draw_mask, ili9341_write_frame_rectangleLE helpers as the rest of main.c.
+   */
+
+  #define GKB_ROWS       4
+  #define GKB_COLS       10
+  #define GKB_KEY_W      64
+  #define GKB_KEY_H      42
+  #define GKB_GAP        4
+  #define GKB_Y_START    240
+  #define GKB_TEXT_MAX   64
+  #define WIFI_MAX_APS   20
+
+  static const char GKB_LOWER[GKB_ROWS][GKB_COLS + 1] = {
+    "1234567890",
+    "qwertyuiop",
+    "asdfghjkl ",
+    "zxcvbnm,.-",
+  };
+  static const char GKB_UPPER[GKB_ROWS][GKB_COLS + 1] = {
+    "!@#$%^&*()",
+    "QWERTYUIOP",
+    "ASDFGHJKL_",
+    "ZXCVBNM?:+",
+  };
+  static const char GKB_SYMBOL[GKB_ROWS][GKB_COLS + 1] = {
+    "1234567890",
+    "-=[]{}\\|/~",
+    "`;:'\"<>,.?",
+    "!@#$%^&*()",
+  };
+
+  typedef enum { GKB_L_LOWER = 0, GKB_L_UPPER, GKB_L_SYMBOL } gkb_layer_t;
+
+  static char gkb_cell(gkb_layer_t layer, int row, int col) {
+    switch (layer) {
+      case GKB_L_UPPER:  return GKB_UPPER[row][col];
+      case GKB_L_SYMBOL: return GKB_SYMBOL[row][col];
+      default:           return GKB_LOWER[row][col];
+    }
+  }
+
+  /* Draw a single key cell (64x42) using FONT_8x16 at 2x. */
+  static void gkb_draw_cell(int kx, int ky, char ch, bool highlight) {
+    uint16_t bg = highlight ? GUI.hl : 0x2104;
+    uint16_t fg = 0xFFFF;
+    uint16_t border = 0x6B4D;
+    int total = GKB_KEY_W * GKB_KEY_H;
+    for (int i = 0; i < total; i++) buffer[i] = bg;
+    for (int i = 0; i < GKB_KEY_W; i++) buffer[i] = border;
+    for (int i = (GKB_KEY_H - 1) * GKB_KEY_W; i < total; i++) buffer[i] = border;
+    for (int r = 0; r < GKB_KEY_H; r++) {
+      buffer[r * GKB_KEY_W] = border;
+      buffer[r * GKB_KEY_W + GKB_KEY_W - 1] = border;
+    }
+    ili9341_write_frame_rectangleLE(kx, ky, GKB_KEY_W, GKB_KEY_H, buffer);
+
+    /* Glyph centered (16x32 at 2x scale). */
+    if (ch != ' ') {
+      int idx = 0;
+      int glyph = (ch >= 32 && ch <= 126) ? ch - 32 : '?' - 32;
+      for (int row = 0; row < 16; row++) {
+        uint8_t bits = FONT_8x16[glyph][row];
+        for (int sr = 0; sr < 2; sr++) {
+          for (int col = 7; col >= 0; col--) {
+            uint16_t px = (bits & (1 << col)) ? fg : bg;
+            buffer[idx++] = px; buffer[idx++] = px;
+          }
+        }
+      }
+      int tx = kx + (GKB_KEY_W - 16) / 2;
+      int ty = ky + (GKB_KEY_H - 32) / 2;
+      ili9341_write_frame_rectangleLE(tx, ty, 16, 32, buffer);
+    }
+  }
+
+  static void gkb_draw_field(const char *title, const char *text, bool password) {
+    /* Title */
+    draw_mask(0, 40, 800, 36);
+    draw_text(20, 40, (char *)title, false, true, false);
+
+    /* Text bar */
+    draw_mask(0, 90, 800, 50);
+    char disp[GKB_TEXT_MAX + 8];
+    if (password) {
+      int n = strlen(text);
+      if (n > GKB_TEXT_MAX) n = GKB_TEXT_MAX;
+      for (int i = 0; i < n; i++) disp[i] = '*';
+      disp[n] = '_';
+      disp[n + 1] = 0;
+    } else {
+      snprintf(disp, sizeof(disp), "%s_", text);
+    }
+    draw_text(20, 96, disp, false, false, false);
+
+    /* Legend */
+    draw_mask(0, 440, 800, 36);
+    draw_text(20, 446,
+      (char *)"A:type  B:del  Y:Aa  X:sym  START:OK  SELECT:cancel",
+      false, false, false);
+  }
+
+  static void gkb_draw_grid(gkb_layer_t layer, int sel_row, int sel_col) {
+    int grid_w = GKB_COLS * (GKB_KEY_W + GKB_GAP) - GKB_GAP;
+    int x0 = (800 - grid_w) / 2;
+    for (int r = 0; r < GKB_ROWS; r++) {
+      for (int c = 0; c < GKB_COLS; c++) {
+        int kx = x0 + c * (GKB_KEY_W + GKB_GAP);
+        int ky = GKB_Y_START + r * (GKB_KEY_H + GKB_GAP);
+        gkb_draw_cell(kx, ky, gkb_cell(layer, r, c), r == sel_row && c == sel_col);
+      }
+    }
+  }
+
+  /*
+   * Modal gamepad keyboard. Writes into out (up to max-1 chars + NUL), returns
+   * true on START (OK), false on SELECT/Menu (cancel). B = backspace, A = type,
+   * Y toggles Aa, X toggles symbols.
+   */
+  static bool show_gamepad_keyboard(char *out, size_t max, bool password, const char *title) {
+    int sel_row = 1, sel_col = 0;
+    gkb_layer_t layer = GKB_L_LOWER;
+    int len = strnlen(out, max - 1);
+    out[len] = 0;
+
+    /* Drain button state so we don't insta-confirm from the caller's A press. */
+    do { vTaskDelay(pdMS_TO_TICKS(30)); odroid_input_gamepad_read(&gamepad); }
+    while (gamepad.values[ODROID_INPUT_A] || gamepad.values[ODROID_INPUT_B] ||
+           gamepad.values[ODROID_INPUT_X] || gamepad.values[ODROID_INPUT_Y] ||
+           gamepad.values[ODROID_INPUT_START] || gamepad.values[ODROID_INPUT_SELECT]);
+
+    clear_screen();
+    gkb_draw_field(title, out, password);
+    gkb_draw_grid(layer, sel_row, sel_col);
+    display_flush();
+
+    while (true) {
+      vTaskDelay(pdMS_TO_TICKS(30));
+      odroid_input_gamepad_read(&gamepad);
+
+      int prev_r = sel_row, prev_c = sel_col;
+      bool moved = false, redraw_field = false;
+
+      if (gamepad.values[ODROID_INPUT_UP])    { sel_row = (sel_row + GKB_ROWS - 1) % GKB_ROWS; moved = true; }
+      else if (gamepad.values[ODROID_INPUT_DOWN])  { sel_row = (sel_row + 1) % GKB_ROWS; moved = true; }
+      else if (gamepad.values[ODROID_INPUT_LEFT])  { sel_col = (sel_col + GKB_COLS - 1) % GKB_COLS; moved = true; }
+      else if (gamepad.values[ODROID_INPUT_RIGHT]) { sel_col = (sel_col + 1) % GKB_COLS; moved = true; }
+
+      if (moved) {
+        int grid_w = GKB_COLS * (GKB_KEY_W + GKB_GAP) - GKB_GAP;
+        int x0 = (800 - grid_w) / 2;
+        int kx_old = x0 + prev_c * (GKB_KEY_W + GKB_GAP);
+        int ky_old = GKB_Y_START + prev_r * (GKB_KEY_H + GKB_GAP);
+        int kx_new = x0 + sel_col * (GKB_KEY_W + GKB_GAP);
+        int ky_new = GKB_Y_START + sel_row * (GKB_KEY_H + GKB_GAP);
+        gkb_draw_cell(kx_old, ky_old, gkb_cell(layer, prev_r, prev_c), false);
+        gkb_draw_cell(kx_new, ky_new, gkb_cell(layer, sel_row, sel_col), true);
+        display_flush();
+        vTaskDelay(pdMS_TO_TICKS(120));
+        continue;
+      }
+
+      if (gamepad.values[ODROID_INPUT_A]) {
+        char ch = gkb_cell(layer, sel_row, sel_col);
+        if (ch != ' ' && len + 1 < (int)max) {
+          out[len++] = ch;
+          out[len] = 0;
+          redraw_field = true;
+        }
+        debounce(ODROID_INPUT_A);
+      } else if (gamepad.values[ODROID_INPUT_B]) {
+        if (len > 0) { out[--len] = 0; redraw_field = true; }
+        debounce(ODROID_INPUT_B);
+      } else if (gamepad.values[ODROID_INPUT_Y]) {
+        layer = (layer == GKB_L_LOWER) ? GKB_L_UPPER : GKB_L_LOWER;
+        gkb_draw_grid(layer, sel_row, sel_col);
+        display_flush();
+        debounce(ODROID_INPUT_Y);
+      } else if (gamepad.values[ODROID_INPUT_X]) {
+        layer = (layer == GKB_L_SYMBOL) ? GKB_L_LOWER : GKB_L_SYMBOL;
+        gkb_draw_grid(layer, sel_row, sel_col);
+        display_flush();
+        debounce(ODROID_INPUT_X);
+      } else if (gamepad.values[ODROID_INPUT_START]) {
+        debounce(ODROID_INPUT_START);
+        return true;
+      } else if (gamepad.values[ODROID_INPUT_SELECT] || gamepad.values[ODROID_INPUT_MENU]) {
+        debounce(ODROID_INPUT_SELECT);
+        return false;
+      }
+
+      if (redraw_field) {
+        gkb_draw_field(title, out, password);
+        display_flush();
+      }
+    }
+  }
+
+  /* ── SSID picker ───────────────────────────────────────────────── */
+
+  static void wifi_draw_scan_list(wifi_mgr_ap_t *aps, int n, int sel, int scroll) {
+    clear_screen();
+    draw_mask(0, 40, 800, 36);
+    draw_text(20, 40, (char *)"SELECT NETWORK", false, true, false);
+
+    int visible = 9;
+    int top_y = 90;
+    for (int i = 0; i < visible; i++) {
+      int idx = scroll + i;
+      int y = top_y + i * 40;
+      draw_mask(0, y - 1, 800, 38);
+      if (idx >= n) continue;
+      char line[80];
+      snprintf(line, sizeof(line), "%c  %-28s %4d dBm %s",
+               idx == sel ? '>' : ' ',
+               aps[idx].ssid,
+               (int)aps[idx].rssi,
+               aps[idx].auth_open ? "open" : "lock");
+      draw_text(20, y, line, false, idx == sel, false);
+    }
+    draw_mask(0, 440, 800, 36);
+    draw_text(20, 446, (char *)"A:select  B:back", false, false, false);
+    display_flush();
+  }
+
+  static bool wifi_pick_ssid(char *out_ssid, size_t max, bool *out_is_open) {
+    /* Status screen first */
+    clear_screen();
+    draw_mask(0, 40, 800, 36);
+    draw_text(20, 40, (char *)"SCANNING NETWORKS...", false, true, false);
+    display_flush();
+
+    wifi_mgr_ap_t *aps = calloc(WIFI_MAX_APS, sizeof(*aps));
+    if (!aps) return false;
+    int n = 0;
+    esp_err_t r = wifi_manager_scan(aps, WIFI_MAX_APS, &n);
+    if (r != ESP_OK || n == 0) {
+      draw_mask(0, 90, 800, 36);
+      draw_text(20, 90, (char *)(n == 0 ? "No networks found." : "Scan failed."), false, false, false);
+      draw_mask(0, 440, 800, 36);
+      draw_text(20, 446, (char *)"Press B to go back", false, false, false);
+      display_flush();
+      /* Wait for B */
+      while (true) {
+        vTaskDelay(pdMS_TO_TICKS(40));
+        odroid_input_gamepad_read(&gamepad);
+        if (gamepad.values[ODROID_INPUT_B]) { debounce(ODROID_INPUT_B); break; }
+      }
+      free(aps);
+      return false;
+    }
+
+    int sel = 0, scroll = 0;
+    const int visible = 9;
+    wifi_draw_scan_list(aps, n, sel, scroll);
+
+    while (true) {
+      vTaskDelay(pdMS_TO_TICKS(40));
+      odroid_input_gamepad_read(&gamepad);
+
+      if (gamepad.values[ODROID_INPUT_UP]) {
+        if (sel > 0) {
+          sel--;
+          if (sel < scroll) scroll = sel;
+          wifi_draw_scan_list(aps, n, sel, scroll);
+        }
+        vTaskDelay(pdMS_TO_TICKS(120));
+      } else if (gamepad.values[ODROID_INPUT_DOWN]) {
+        if (sel < n - 1) {
+          sel++;
+          if (sel >= scroll + visible) scroll = sel - visible + 1;
+          wifi_draw_scan_list(aps, n, sel, scroll);
+        }
+        vTaskDelay(pdMS_TO_TICKS(120));
+      } else if (gamepad.values[ODROID_INPUT_A]) {
+        strncpy(out_ssid, aps[sel].ssid, max - 1);
+        out_ssid[max - 1] = 0;
+        if (out_is_open) *out_is_open = aps[sel].auth_open;
+        debounce(ODROID_INPUT_A);
+        free(aps);
+        return true;
+      } else if (gamepad.values[ODROID_INPUT_B]) {
+        debounce(ODROID_INPUT_B);
+        free(aps);
+        return false;
+      }
+    }
+  }
+
+  /* ── Main WiFi screen ──────────────────────────────────────────── */
+
+  static bool s_wifi_initialized = false;
+
+  static void wifi_draw_status(void) {
+    clear_screen();
+    draw_mask(0, 40, 800, 36);
+    draw_text(20, 40, (char *)"WIFI UPLOAD", false, true, false);
+
+    char ssid[WIFI_MGR_SSID_MAX] = "";
+    char psk[WIFI_MGR_PSK_MAX]   = "";
+    wifi_manager_get_saved_creds(ssid, sizeof(ssid), psk, sizeof(psk));
+
+    char line[128];
+    if (wifi_manager_is_connected()) {
+      char ip[20];
+      wifi_manager_get_ip(ip, sizeof(ip));
+      snprintf(line, sizeof(line), "Status: CONNECTED  (%s)", ssid);
+      draw_text(20, 110, line, false, false, false);
+      snprintf(line, sizeof(line), "IP:     %s", ip);
+      draw_text(20, 150, line, false, false, false);
+      snprintf(line, sizeof(line), "URL:    http://%s/", ip);
+      draw_text(20, 190, line, false, true, false);
+      snprintf(line, sizeof(line), "Server: %s", http_upload_is_running() ? "RUNNING" : "STOPPED");
+      draw_text(20, 230, line, false, false, false);
+
+      draw_text(20, 300, (char *)"Open the URL on any phone or laptop on", false, false, false);
+      draw_text(20, 334, (char *)"the same WiFi to upload ROMs to /sd.", false, false, false);
+
+      draw_mask(0, 440, 800, 36);
+      draw_text(20, 446,
+        http_upload_is_running()
+          ? (char *)"A:stop server  X:forget network  B:back"
+          : (char *)"A:start server  X:forget network  B:back",
+        false, false, false);
+    } else {
+      if (ssid[0]) {
+        snprintf(line, sizeof(line), "Status: DISCONNECTED  (saved: %s)", ssid);
+      } else {
+        snprintf(line, sizeof(line), "Status: DISCONNECTED  (no saved network)");
+      }
+      draw_text(20, 110, line, false, false, false);
+      draw_text(20, 180, (char *)"A:scan & connect", false, false, false);
+      if (ssid[0]) {
+        draw_text(20, 220, (char *)"Y:reconnect to saved network", false, false, false);
+        draw_text(20, 260, (char *)"X:forget saved network", false, false, false);
+      }
+      draw_mask(0, 440, 800, 36);
+      draw_text(20, 446, (char *)"A:scan  B:back", false, false, false);
+    }
+    display_flush();
+  }
+
+  static void wifi_draw_busy(const char *msg) {
+    clear_screen();
+    draw_mask(0, 40, 800, 36);
+    draw_text(20, 40, (char *)"WIFI UPLOAD", false, true, false);
+    draw_mask(0, 200, 800, 36);
+    draw_text(20, 200, (char *)msg, false, true, false);
+    display_flush();
+  }
+
+  static void wifi_ota_progress(int pct, void *user) {
+    (void)user;
+    char msg[48];
+    snprintf(msg, sizeof(msg), "Updating C6 firmware: %d%%", pct);
+    wifi_draw_busy(msg);
+  }
+
+  static esp_err_t wifi_try_connect(const char *ssid, const char *psk) {
+    char msg[96];
+    snprintf(msg, sizeof(msg), "Connecting to %s...", ssid);
+    wifi_draw_busy(msg);
+    return wifi_manager_connect(ssid, psk, 15000);
+  }
+
+  void show_wifi_screen(void) {
+    /* Lazy init: the first entry takes a moment (esp-hosted handshake + maybe OTA). */
+    if (!s_wifi_initialized) {
+      wifi_draw_busy("Starting WiFi co-processor...");
+      esp_err_t r = wifi_manager_init(wifi_ota_progress, NULL);
+      if (r != ESP_OK) {
+        wifi_draw_busy("WiFi init failed. Press B.");
+        while (true) {
+          vTaskDelay(pdMS_TO_TICKS(40));
+          odroid_input_gamepad_read(&gamepad);
+          if (gamepad.values[ODROID_INPUT_B]) { debounce(ODROID_INPUT_B); break; }
+        }
+        return;
+      }
+      s_wifi_initialized = true;
+
+      /* First entry: auto-connect to saved network if any. */
+      if (wifi_manager_has_saved_creds()) {
+        char ssid[WIFI_MGR_SSID_MAX], psk[WIFI_MGR_PSK_MAX];
+        if (wifi_manager_get_saved_creds(ssid, sizeof(ssid), psk, sizeof(psk)) == ESP_OK) {
+          if (wifi_try_connect(ssid, psk) == ESP_OK) {
+            http_upload_start();
+          }
+        }
+      }
+    }
+
+    wifi_draw_status();
+
+    while (true) {
+      vTaskDelay(pdMS_TO_TICKS(40));
+      odroid_input_gamepad_read(&gamepad);
+
+      if (gamepad.values[ODROID_INPUT_B]) {
+        debounce(ODROID_INPUT_B);
+        break;
+      }
+
+      if (gamepad.values[ODROID_INPUT_X]) {
+        debounce(ODROID_INPUT_X);
+        wifi_manager_clear_creds();
+        wifi_manager_disconnect();
+        http_upload_stop();
+        wifi_draw_status();
+        continue;
+      }
+
+      if (wifi_manager_is_connected()) {
+        if (gamepad.values[ODROID_INPUT_A]) {
+          debounce(ODROID_INPUT_A);
+          if (http_upload_is_running()) http_upload_stop();
+          else http_upload_start();
+          wifi_draw_status();
+        }
+        continue;
+      }
+
+      /* Disconnected branch */
+      if (gamepad.values[ODROID_INPUT_Y] && wifi_manager_has_saved_creds()) {
+        debounce(ODROID_INPUT_Y);
+        char ssid[WIFI_MGR_SSID_MAX], psk[WIFI_MGR_PSK_MAX];
+        if (wifi_manager_get_saved_creds(ssid, sizeof(ssid), psk, sizeof(psk)) == ESP_OK) {
+          if (wifi_try_connect(ssid, psk) == ESP_OK) {
+            http_upload_start();
+          }
+        }
+        wifi_draw_status();
+        continue;
+      }
+
+      if (gamepad.values[ODROID_INPUT_A]) {
+        debounce(ODROID_INPUT_A);
+        char ssid[WIFI_MGR_SSID_MAX] = "";
+        bool is_open = false;
+        if (!wifi_pick_ssid(ssid, sizeof(ssid), &is_open)) {
+          wifi_draw_status();
+          continue;
+        }
+        char psk[WIFI_MGR_PSK_MAX] = "";
+        if (!is_open) {
+          char title[64];
+          snprintf(title, sizeof(title), "PASSWORD FOR %s", ssid);
+          if (!show_gamepad_keyboard(psk, sizeof(psk), true, title)) {
+            wifi_draw_status();
+            continue;
+          }
+        }
+        if (wifi_try_connect(ssid, psk) == ESP_OK) {
+          wifi_manager_save_creds(ssid, psk);
+          http_upload_start();
+        } else {
+          wifi_draw_busy("Connect failed. Press B.");
+          while (true) {
+            vTaskDelay(pdMS_TO_TICKS(40));
+            odroid_input_gamepad_read(&gamepad);
+            if (gamepad.values[ODROID_INPUT_B]) { debounce(ODROID_INPUT_B); break; }
+          }
+        }
+        wifi_draw_status();
+        continue;
+      }
+    }
+  }
+
+//}#pragma endregion WiFi
+
 //{#pragma region Recents
   void create_recents() {
     //  printf("\n----- %s START -----", __func__);
@@ -4341,7 +4868,7 @@
         if (gamepad.values[ODROID_INPUT_UP]) {
           if (STEP == 0) {
             SETTING--;
-            if (SETTING < 0) SETTING = 2;
+            if (SETTING < 0) SETTING = 3;
             draw_settings();
           }
           usleep(200000);
@@ -4350,7 +4877,7 @@
         if (gamepad.values[ODROID_INPUT_DOWN]) {
           if (STEP == 0) {
             SETTING++;
-            if (SETTING > 2) SETTING = 0;
+            if (SETTING > 3) SETTING = 0;
             draw_settings();
           }
           usleep(200000);
@@ -4361,6 +4888,13 @@
           if (STEP == 0) {
             if (SETTING == 0) {
               delete_recents();
+            } else if (SETTING == 3) {
+              show_wifi_screen();
+              /* User may have uploaded new ROMs — refresh per-system counts. */
+              count_all_roms();
+              /* Full-screen takeover — rebuild the carousel from scratch. */
+              clear_screen();
+              restore_layout();
             }
           } else if (STEP >= 3) {
             /* Enter ROM browser for emulator systems */

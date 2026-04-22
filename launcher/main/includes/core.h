@@ -57,6 +57,12 @@
 #include "serial_upload.h"
 
 /*
+  WiFi (STA via ESP-Hosted on ESP32-C6) + HTTP file upload server
+*/
+#include "wifi_manager.h"
+#include "http_upload.h"
+
+/*
   Odroid-compatible APIs (ESP32-P4 implementation)
 */
 #include "odroid_settings.h"

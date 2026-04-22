@@ -64,11 +64,12 @@ for target in "${TARGETS[@]}"; do
         bin=$(bin_name "$target")
         cp "build/$bin" "$BINS/$bin"
 
-        # Copy boot files from launcher
+        # Copy boot files + C6 WiFi slave firmware from launcher
         if [ "$target" = "launcher" ]; then
             cp build/bootloader/bootloader.bin "$BINS/bootloader.bin"
             cp build/partition_table/partition-table.bin "$BINS/partition-table.bin"
             cp build/ota_data_initial.bin "$BINS/ota_data_initial.bin"
+            cp "$ROOT/launcher/main/c6_slave/network_adapter_esp32c6.bin" "$BINS/c6_fw.bin"
         fi
 
         echo "$target: OK"

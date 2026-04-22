@@ -1,0 +1,6 @@
+## IDF Component Manager Manifest File
+## Launcher dependencies (WiFi via ESP-Hosted on ESP32-C6 co-processor)
+dependencies:
+  idf: "^5.5"
+  espressif/esp_wifi_remote: "^1.5.0"
+  espressif/esp_hosted: "==2.12.3"

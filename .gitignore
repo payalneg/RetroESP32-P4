@@ -10,6 +10,8 @@ firmware/
 # === ESP-IDF generated config (only .defaults are tracked) ===
 sdkconfig
 **/sdkconfig
+*.old
+**/sdkconfig.old
 !sdkconfig.defaults
 !**/sdkconfig.defaults
 !apps/sdkconfig_common.defaults

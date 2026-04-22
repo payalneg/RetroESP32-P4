@@ -173,6 +173,11 @@ void draw_browser_list();
 void browser_seek_and_draw();
 
 /*
+  WiFi screen (full-screen modal invoked from SETTINGS menu)
+*/
+void show_wifi_screen(void);
+
+/*
   Launcher
 */
 static void launcher();

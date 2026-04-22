@@ -21,6 +21,7 @@ Copy-Item "build\launcher.bin" "$BINS\launcher.bin" -Force
 Copy-Item "build\bootloader\bootloader.bin" "$BINS\bootloader.bin" -Force
 Copy-Item "build\partition_table\partition-table.bin" "$BINS\partition-table.bin" -Force
 Copy-Item "build\ota_data_initial.bin" "$BINS\ota_data_initial.bin" -Force
+Copy-Item "$ROOT\launcher\main\c6_slave\network_adapter_esp32c6.bin" "$BINS\c6_fw.bin" -Force
 Pop-Location
 Write-Host "Launcher: OK" -ForegroundColor Green
 

@@ -24,6 +24,7 @@ cp build/launcher.bin           "$BINS/launcher.bin"
 cp build/bootloader/bootloader.bin "$BINS/bootloader.bin"
 cp build/partition_table/partition-table.bin "$BINS/partition-table.bin"
 cp build/ota_data_initial.bin   "$BINS/ota_data_initial.bin"
+cp "$ROOT/launcher/main/c6_slave/network_adapter_esp32c6.bin" "$BINS/c6_fw.bin"
 echo "Launcher: OK"
 
 # ── Build Emulator Apps ────────────────────────────────────────
