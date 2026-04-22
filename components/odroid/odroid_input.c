@@ -23,41 +23,23 @@
 #include "odroid_input.h"
 #include "pins_config.h"
 #include "gamepad.h"
-#include "gt911_touch.h"
 
 #include <string.h>
 #include "esp_log.h"
-#include "esp_adc/adc_oneshot.h"
-#include "soc/adc_channel.h"
 #include "esp_timer.h"
 
 #ifdef GAMEPAD_USE_GPIO
 #include "driver/gpio.h"
 #endif
 
-/* Touch zone thresholds (GT911 portrait coords, 480×800) */
-#define TOUCH_MENU_Y_MAX   170   /* y < 170 → left shoulder (landscape left)  */
-#define TOUCH_VOL_Y_MIN    630   /* y > 630 → right shoulder (landscape right) */
-
-/* Touch panel is sampled at most 2 Hz (every 500 ms) to avoid ~10% CPU overhead */
-#define TOUCH_POLL_INTERVAL_US  500000LL
-
 static const char *TAG = "odroid_input";
 static bool s_initialized = false;
 
-/* Cached touch state — updated at 2 Hz */
-static volatile int s_touch_menu   = 0;
-static volatile int s_touch_volume = 0;
-static int64_t      s_touch_last_us = 0;
-
-/* ─── Paddle ADC (GPIO 52 = ADC2_CH3 on ESP32-P4) ───────────────── */
-#define PADDLE_ADC_UNIT    ADC_UNIT_2
-#define PADDLE_ADC_CHANNEL ADC_CHANNEL_3   /* GPIO 52 */
-
+/* GPIO 52 is now a digital SELECT button (see pins_config.h), no longer a paddle ADC.
+ * odroid_paddle_adc_raw is kept as a stub so consumers (Handy/Stella) still link. */
 volatile int odroid_paddle_adc_raw = -1;
 bool odroid_input_xy_menu_disable = false;
 bool odroid_input_touch_buttons_disable = false;
-static adc_oneshot_unit_handle_t s_paddle_adc_handle = NULL;
 
 /* ─── GPIO Gamepad ──────────────────────────────────────────────── */
 #ifdef GAMEPAD_USE_GPIO
@@ -65,7 +47,7 @@ static const gpio_num_t s_gp_gpio_pins[] = {
     GP_GPIO_UP, GP_GPIO_DOWN, GP_GPIO_LEFT, GP_GPIO_RIGHT,
     GP_GPIO_GEN_A, GP_GPIO_GEN_B, GP_GPIO_GEN_C,
     GP_GPIO_GEN_X, GP_GPIO_GEN_Y, GP_GPIO_GEN_Z,
-    GP_GPIO_START
+    GP_GPIO_START, GP_GPIO_SELECT
 };
 #define GP_GPIO_COUNT (sizeof(s_gp_gpio_pins) / sizeof(s_gp_gpio_pins[0]))
 
@@ -110,6 +92,7 @@ static void gpio_gamepad_read(odroid_gamepad_state *state)
         { GP_GPIO_GEN_Y, ODROID_INPUT_R,     "GEN_Y" },
         { GP_GPIO_GEN_Z, ODROID_INPUT_L,     "GEN_Z" },
         { GP_GPIO_START, ODROID_INPUT_START, "START" },
+        { GP_GPIO_SELECT,ODROID_INPUT_SELECT,"SELECT"},
     };
     static uint16_t prev_mask = 0;
     uint16_t cur_mask = 0;
@@ -188,39 +171,9 @@ void odroid_input_gamepad_read(odroid_gamepad_state *state)
         /* System buttons */
         state->values[ODROID_INPUT_SELECT] = (gp.buttons & GAMEPAD_BTN_SELECT) ? 1 : 0;
         state->values[ODROID_INPUT_START]  = (gp.buttons & GAMEPAD_BTN_START)  ? 1 : 0;
-
-        /* Read paddle potentiometer if ADC has been initialised */
-        if (s_paddle_adc_handle) {
-            int raw = 0;
-            if (adc_oneshot_read(s_paddle_adc_handle, PADDLE_ADC_CHANNEL, &raw) == ESP_OK) {
-                odroid_paddle_adc_raw = raw;
-            }
-        }
     }
 
-    /* Touch-panel virtual shoulder buttons — sampled at 2 Hz to avoid CPU overhead.
-     * Disabled when touch keyboard is active (odroid_input_touch_buttons_disable). */
-    if (!odroid_input_touch_buttons_disable) {
-        int64_t now = esp_timer_get_time();
-        if (now - s_touch_last_us >= TOUCH_POLL_INTERVAL_US) {
-            s_touch_last_us = now;
-            uint16_t tx = 0, ty = 0;
-            int menu = 0, vol = 0;
-            if (gt911_touch_get_xy(&tx, &ty)) {
-                if (ty < TOUCH_MENU_Y_MAX)
-                    menu = 1;
-                else if (ty > TOUCH_VOL_Y_MIN)
-                    vol = 1;
-            }
-            s_touch_menu   = menu;
-            s_touch_volume = vol;
-        }
-        state->values[ODROID_INPUT_MENU]   |= s_touch_menu;
-        state->values[ODROID_INPUT_VOLUME] |= s_touch_volume;
-    } else {
-        s_touch_menu = 0;
-        s_touch_volume = 0;
-    }
+    /* Touch-panel MENU/VOLUME shoulder zones removed — use START+SELECT combo. */
 
     /* X → Menu, Y → Volume for emulators that lack native X/Y (skip for SNES) */
     if (!odroid_input_xy_menu_disable) {
@@ -233,6 +186,14 @@ void odroid_input_gamepad_read(odroid_gamepad_state *state)
      * GPIO face buttons never accidentally trigger MENU/VOLUME. */
     gpio_gamepad_read(state);
 #endif
+
+    /* START + SELECT simultaneously → open in-game menu. Swallow the
+     * individual START/SELECT so the running game doesn't see them. */
+    if (state->values[ODROID_INPUT_START] && state->values[ODROID_INPUT_SELECT]) {
+        state->values[ODROID_INPUT_MENU]   = 1;
+        state->values[ODROID_INPUT_START]  = 0;
+        state->values[ODROID_INPUT_SELECT] = 0;
+    }
 }
 
 odroid_gamepad_state odroid_input_read_raw(void)
@@ -244,20 +205,8 @@ odroid_gamepad_state odroid_input_read_raw(void)
 
 void odroid_paddle_adc_init(void)
 {
-    if (s_paddle_adc_handle) return;  /* already initialised */
-
-    adc_oneshot_unit_init_cfg_t unit_cfg = {
-        .unit_id = PADDLE_ADC_UNIT,
-    };
-    ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit_cfg, &s_paddle_adc_handle));
-
-    adc_oneshot_chan_cfg_t chan_cfg = {
-        .atten  = ADC_ATTEN_DB_12,
-        .bitwidth = ADC_BITWIDTH_12,
-    };
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(s_paddle_adc_handle,
-                                               PADDLE_ADC_CHANNEL, &chan_cfg));
-    ESP_LOGI(TAG, "Paddle ADC initialised: ADC2_CH3 (GPIO 52), 12-bit, 12dB atten");
+    /* GPIO 52 is now wired as a digital SELECT button — paddle ADC disabled. */
+    ESP_LOGI(TAG, "Paddle ADC: disabled (GPIO 52 reassigned to SELECT button)");
 }
 
 void odroid_input_battery_level_init(void)

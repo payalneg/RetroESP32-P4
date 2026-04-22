@@ -70,6 +70,7 @@
 #define GP_GPIO_GEN_Y   31   /* → ODROID_INPUT_R → PAD_Y */
 #define GP_GPIO_GEN_Z   30   /* → ODROID_INPUT_L → PAD_Z */
 #define GP_GPIO_START   29
+#define GP_GPIO_SELECT  52   /* physical SELECT button (active low) */
 #endif
 
 /* SD MMC Pins (same for both boards) */
