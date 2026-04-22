@@ -94,6 +94,23 @@ void odroid_settings_Backlight_set(int32_t value)
     nvs_set_i32_commit("Backlight", value);
 }
 
+/* ─── Genesis frame skip ──────────────────────────────────────── */
+
+int32_t odroid_settings_GenFrameskip_get(void)
+{
+    int32_t v = nvs_get_i32_default("GenFrameskip", 2);
+    if (v < 1) v = 1;
+    if (v > 5) v = 5;
+    return v;
+}
+
+void odroid_settings_GenFrameskip_set(int32_t value)
+{
+    if (value < 1) value = 1;
+    if (value > 5) value = 5;
+    nvs_set_i32_commit("GenFrameskip", value);
+}
+
 /* ─── ROM File Path ───────────────────────────────────────────── */
 
 static char s_rom_path[256] = "";

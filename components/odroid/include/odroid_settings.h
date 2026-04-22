@@ -43,6 +43,10 @@ void    odroid_settings_Volume_set(int32_t value);
 int32_t odroid_settings_Backlight_get(void);
 void    odroid_settings_Backlight_set(int32_t value);
 
+/* Genesis frame skip (1..5, render 1 of every N frames). */
+int32_t odroid_settings_GenFrameskip_get(void);
+void    odroid_settings_GenFrameskip_set(int32_t value);
+
 /* ROM file path (last launched ROM) */
 char*   odroid_settings_RomFilePath_get(void);
 void    odroid_settings_RomFilePath_set(const char* path);

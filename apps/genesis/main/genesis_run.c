@@ -134,7 +134,7 @@ static int16_t *audio_dma_buf[AUD_QUEUE_DEPTH] = { NULL, NULL };
  * volatile int is fine — torn reads at most show a stale integer. */
 static volatile int   g_current_fps = 0;
 
-/* Frame skip — start conservative, can be tuned */
+/* Frame skip — configurable from in-game menu (1..5, persisted in NVS) */
 static int frameskip  = 2;    /* render 1 of every N frames */
 
 /* Scanline loop state — scan_line must be non-static (extern'd by core) */
@@ -497,6 +497,7 @@ enum {
     GEN_MENU_LOAD,
     GEN_MENU_VOLUME,
     GEN_MENU_BRIGHT,
+    GEN_MENU_FRAMESKIP,
     GEN_MENU_EXIT,
     GEN_MENU_COUNT
 };
@@ -515,7 +516,7 @@ static bool genesis_show_menu(int initial_sel)
     const int ITEMS = GEN_MENU_COUNT;
     const char *labels[] = {
         "RESUME", "SAVE STATE", "LOAD STATE",
-        "VOLUME", "BRIGHTNESS", "EXIT GAME"
+        "VOLUME", "BRIGHTNESS", "FRAME SKIP", "EXIT GAME"
     };
 
     int volume = (int)odroid_audio_volume_get();
@@ -587,6 +588,13 @@ static bool genesis_show_menu(int initial_sel)
                 uint16_t col = (i == sel) ? DCOL_GREEN : DCOL_YELLOW;
                 menu_draw_bar(fb, fw, fh, bar_x, bar_y, bar_w, bar_h, lvl, maxl, col);
             }
+
+            /* Numeric value for FRAME SKIP row */
+            if (i == GEN_MENU_FRAMESKIP) {
+                char buf[4];
+                snprintf(buf, sizeof(buf), "%d", frameskip);
+                menu_draw_str(fb, fw, box_x + box_w - 16, ty, fh, buf, color);
+            }
         }
 
         if (status_msg && status_timeout > 0) {
@@ -606,7 +614,7 @@ static bool genesis_show_menu(int initial_sel)
         if (gp.values[ODROID_INPUT_DOWN] && !prev.values[ODROID_INPUT_DOWN])
             sel = (sel + 1) % ITEMS;
 
-        /* LEFT / RIGHT adjust the current row's value (VOLUME or BRIGHTNESS) */
+        /* LEFT / RIGHT adjust the current row's value */
         if (gp.values[ODROID_INPUT_LEFT] && !prev.values[ODROID_INPUT_LEFT]) {
             if (sel == GEN_MENU_VOLUME && volume > 0) {
                 volume--;
@@ -616,6 +624,9 @@ static bool genesis_show_menu(int initial_sel)
                 bright--;
                 odroid_settings_Backlight_set(bright);
                 odroid_display_set_backlight(bright);
+            } else if (sel == GEN_MENU_FRAMESKIP && frameskip > 1) {
+                frameskip--;
+                odroid_settings_GenFrameskip_set(frameskip);
             }
         }
         if (gp.values[ODROID_INPUT_RIGHT] && !prev.values[ODROID_INPUT_RIGHT]) {
@@ -627,6 +638,9 @@ static bool genesis_show_menu(int initial_sel)
                 bright++;
                 odroid_settings_Backlight_set(bright);
                 odroid_display_set_backlight(bright);
+            } else if (sel == GEN_MENU_FRAMESKIP && frameskip < 5) {
+                frameskip++;
+                odroid_settings_GenFrameskip_set(frameskip);
             }
         }
 
@@ -661,6 +675,10 @@ static bool genesis_show_menu(int initial_sel)
                 bright = (bright + 1) % 10;
                 odroid_settings_Backlight_set(bright);
                 odroid_display_set_backlight(bright);
+            }
+            if (sel == GEN_MENU_FRAMESKIP) {
+                frameskip = (frameskip % 5) + 1;  /* cycles 1..5 */
+                odroid_settings_GenFrameskip_set(frameskip);
             }
             if (sel == GEN_MENU_EXIT) return true;
         }
@@ -1048,6 +1066,9 @@ void genesis_run(const char *rom_path)
 
     /* HUD (FPS / battery) buffers still needed */
     genesis_init_hud_buffers();
+
+    /* Load persisted frame-skip from NVS */
+    frameskip = odroid_settings_GenFrameskip_get();
 
     /* Genesis 6-button pad needs X/Y as face buttons.
      * MENU and VOLUME are handled by the touchscreen shoulder zones. */
