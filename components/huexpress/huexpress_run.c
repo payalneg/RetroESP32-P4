@@ -505,8 +505,9 @@ static void pce_menu_fill_rect(uint16_t *fb, int x, int y, int w, int h, uint16_
 #define PCE_COLOR_CYAN    0xFF07
 
 /* ────────────────────────────────────────────────────────────────── */
-/*  Volume overlay                                                    */
+/*  Volume overlay — replaced by VOLUME row in in-game menu           */
 /* ────────────────────────────────────────────────────────────────── */
+#if 0
 static void pce_show_volume_overlay(void)
 {
     uint16_t *fb = display_get_emu_buffer();
@@ -604,6 +605,7 @@ static void pce_show_volume_overlay(void)
         timeout--;
     }
 }
+#endif
 
 /* ────────────────────────────────────────────────────────────────── */
 /*  In-game menu                                                      */
@@ -630,31 +632,57 @@ static void pce_resume_load_cb(void)
 #define PCE_MENU_RELOAD     3
 #define PCE_MENU_OVERWRITE  4
 #define PCE_MENU_DELETE     5
-#define PCE_MENU_EXIT       6
+#define PCE_MENU_VOLUME     6
+#define PCE_MENU_BRIGHT     7
+#define PCE_MENU_EXIT       8
+
+static void pce_menu_draw_bar(uint16_t *fb, int x, int y, int w, int h,
+                              int level, int max_level, uint16_t fill_col)
+{
+    pce_menu_fill_rect(fb, x, y, w, h, PCE_COLOR_DKGRAY);
+    if (max_level > 0 && level > 0) {
+        int fill_w = (w * level) / max_level;
+        pce_menu_fill_rect(fb, x, y, fill_w, h, fill_col);
+    }
+}
+
+static void pce_build_menu(const char *labels[], int ids[], int *count, bool has_save)
+{
+    int c = 0;
+    labels[c] = "Resume Game";       ids[c] = PCE_MENU_RESUME;    c++;
+    labels[c] = "Restart Game";      ids[c] = PCE_MENU_RESTART;   c++;
+    labels[c] = "Save Game";         ids[c] = PCE_MENU_SAVE;      c++;
+    if (has_save) {
+        labels[c] = "Reload Game";   ids[c] = PCE_MENU_RELOAD;    c++;
+        labels[c] = "Overwrite Save";ids[c] = PCE_MENU_OVERWRITE; c++;
+        labels[c] = "Delete Save";   ids[c] = PCE_MENU_DELETE;    c++;
+    }
+    labels[c] = "Volume";            ids[c] = PCE_MENU_VOLUME;    c++;
+    labels[c] = "Brightness";        ids[c] = PCE_MENU_BRIGHT;    c++;
+    labels[c] = "Exit Game";         ids[c] = PCE_MENU_EXIT;      c++;
+    *count = c;
+}
 
 /* Returns: true = keep running, false = exit game */
-static bool show_game_menu(void)
+static bool show_game_menu(int initial_id)
 {
     uint16_t *fb = display_get_emu_buffer();
     if (!fb) return true;
 
     bool has_save = pce_check_save_exists();
 
-    const char *labels[8];
-    int ids[8];
+    const char *labels[12];
+    int ids[12];
     int count = 0;
-
-    labels[count] = "Resume Game";      ids[count] = PCE_MENU_RESUME;    count++;
-    labels[count] = "Restart Game";     ids[count] = PCE_MENU_RESTART;   count++;
-    labels[count] = "Save Game";        ids[count] = PCE_MENU_SAVE;      count++;
-    if (has_save) {
-        labels[count] = "Reload Game";      ids[count] = PCE_MENU_RELOAD;    count++;
-        labels[count] = "Overwrite Save";   ids[count] = PCE_MENU_OVERWRITE; count++;
-        labels[count] = "Delete Save";      ids[count] = PCE_MENU_DELETE;    count++;
-    }
-    labels[count] = "Exit Game";        ids[count] = PCE_MENU_EXIT;      count++;
+    pce_build_menu(labels, ids, &count, has_save);
 
     int selected = 0;
+    for (int i = 0; i < count; i++) if (ids[i] == initial_id) { selected = i; break; }
+
+    int volume = (int)odroid_audio_volume_get();
+    int bright = odroid_settings_Backlight_get();
+    if (bright < 0) bright = 0;
+    if (bright > 9) bright = 9;
 
     odroid_gamepad_state prev;
     odroid_input_gamepad_read(&prev);
@@ -701,6 +729,16 @@ static bool show_game_menu(void)
             if (i == selected)
                 pce_menu_draw_char(fb, box_x + 6, oy, '>', PCE_COLOR_YELLOW);
             pce_menu_draw_string(fb, ox, oy, labels[i], color);
+
+            if (ids[i] == PCE_MENU_VOLUME || ids[i] == PCE_MENU_BRIGHT) {
+                int bar_w = 70, bar_h = 6;
+                int bar_x = box_x + box_w - bar_w - 8;
+                int bar_y = oy + 1;
+                int lvl  = (ids[i] == PCE_MENU_VOLUME) ? volume : bright;
+                int maxl = (ids[i] == PCE_MENU_VOLUME)
+                             ? (ODROID_VOLUME_LEVEL_COUNT - 1) : 9;
+                pce_menu_draw_bar(fb, bar_x, bar_y, bar_w, bar_h, lvl, maxl, PCE_COLOR_YELLOW);
+            }
         }
 
         /* Flash message */
@@ -726,6 +764,30 @@ static bool show_game_menu(void)
             selected = (selected - 1 + count) % count;
         if (js.values[ODROID_INPUT_DOWN] && !prev.values[ODROID_INPUT_DOWN])
             selected = (selected + 1) % count;
+
+        /* LEFT / RIGHT: adjust VOLUME / BRIGHTNESS rows */
+        if (js.values[ODROID_INPUT_LEFT] && !prev.values[ODROID_INPUT_LEFT]) {
+            if (ids[selected] == PCE_MENU_VOLUME && volume > 0) {
+                volume--;
+                odroid_audio_volume_set(volume);
+                odroid_settings_Volume_set(volume);
+            } else if (ids[selected] == PCE_MENU_BRIGHT && bright > 0) {
+                bright--;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
+        if (js.values[ODROID_INPUT_RIGHT] && !prev.values[ODROID_INPUT_RIGHT]) {
+            if (ids[selected] == PCE_MENU_VOLUME && volume < ODROID_VOLUME_LEVEL_COUNT - 1) {
+                volume++;
+                odroid_audio_volume_set(volume);
+                odroid_settings_Volume_set(volume);
+            } else if (ids[selected] == PCE_MENU_BRIGHT && bright < 9) {
+                bright++;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
 
         /* B or MENU = resume */
         if ((js.values[ODROID_INPUT_B] && !prev.values[ODROID_INPUT_B]) ||
@@ -753,14 +815,7 @@ static bool show_game_menu(void)
                         flash_msg = "Saved!";
                         if (!has_save) {
                             has_save = true;
-                            count = 0;
-                            labels[count] = "Resume Game";      ids[count] = PCE_MENU_RESUME;    count++;
-                            labels[count] = "Restart Game";     ids[count] = PCE_MENU_RESTART;   count++;
-                            labels[count] = "Save Game";        ids[count] = PCE_MENU_SAVE;      count++;
-                            labels[count] = "Reload Game";      ids[count] = PCE_MENU_RELOAD;    count++;
-                            labels[count] = "Overwrite Save";   ids[count] = PCE_MENU_OVERWRITE; count++;
-                            labels[count] = "Delete Save";      ids[count] = PCE_MENU_DELETE;    count++;
-                            labels[count] = "Exit Game";        ids[count] = PCE_MENU_EXIT;      count++;
+                            pce_build_menu(labels, ids, &count, has_save);
                         }
                     } else {
                         flash_msg = "Error!";
@@ -790,16 +845,24 @@ static bool show_game_menu(void)
                     if (pce_delete_save()) {
                         flash_msg = "Deleted!";
                         has_save = false;
-                        count = 0;
-                        labels[count] = "Resume Game";    ids[count] = PCE_MENU_RESUME;  count++;
-                        labels[count] = "Restart Game";   ids[count] = PCE_MENU_RESTART; count++;
-                        labels[count] = "Save Game";      ids[count] = PCE_MENU_SAVE;    count++;
-                        labels[count] = "Exit Game";      ids[count] = PCE_MENU_EXIT;    count++;
+                        pce_build_menu(labels, ids, &count, has_save);
                         if (selected >= count) selected = count - 1;
                     } else {
                         flash_msg = "Error!";
                     }
                     flash_timer = 15;
+                    break;
+
+                case PCE_MENU_VOLUME:
+                    volume = (volume + 1) % ODROID_VOLUME_LEVEL_COUNT;
+                    odroid_audio_volume_set(volume);
+                    odroid_settings_Volume_set(volume);
+                    break;
+
+                case PCE_MENU_BRIGHT:
+                    bright = (bright + 1) % 10;
+                    odroid_settings_Backlight_set(bright);
+                    odroid_display_set_backlight(bright);
                     break;
 
                 case PCE_MENU_EXIT:
@@ -864,7 +927,7 @@ int osd_keyboard(void)
     if (!ignoreMenuButton &&
         previousJoystickState.values[ODROID_INPUT_MENU] &&
         !joystick.values[ODROID_INPUT_MENU]) {
-        if (!show_game_menu()) {
+        if (!show_game_menu(PCE_MENU_RESUME)) {
             pce_quit_flag = true;
             return 1;  /* non-zero triggers INT_QUIT in engine */
         }
@@ -873,12 +936,20 @@ int osd_keyboard(void)
         io.JOY[0] = 0;  /* suppress any residual input this frame */
     }
 
-    /* Volume button (Y) — edge-triggered */
+    /* Volume button (Y) — open menu on VOLUME row */
     if (!previousJoystickState.values[ODROID_INPUT_VOLUME] &&
         joystick.values[ODROID_INPUT_VOLUME]) {
+        if (!show_game_menu(PCE_MENU_VOLUME)) {
+            pce_quit_flag = true;
+            return 1;
+        }
+    }
+#if 0
+    {
         pce_show_volume_overlay();
         odroid_input_gamepad_read(&joystick);
     }
+#endif
 
     previousJoystickState = joystick;
 

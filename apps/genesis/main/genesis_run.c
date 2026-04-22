@@ -344,11 +344,7 @@ static void genesis_video_task(void *arg)
             ili9341_write_frame_rgb565_custom(gen_rgb565, 320, h, 2.0f, false);
         }
 
-        /* Draw sidebar buttons on first frames */
-        if (sidebar_countdown > 0) {
-            genesis_blit_sidebar_buttons();
-            sidebar_countdown--;
-        }
+        (void)sidebar_countdown;  /* sidebar labels disabled */
 
         /* HUD — FPS top-left, battery top-right (landscape).
          * Re-render only on value change; blit every frame (small, cheap). */
@@ -481,110 +477,32 @@ static bool genesis_do_load_state(void)
     return ok;
 }
 
-/* ─── Volume overlay (same pattern as SNES) ────────────────────── */
-static void genesis_show_volume(void)
+static void menu_draw_bar(uint16_t *fb, int stride, int fh,
+                          int x, int y, int w, int h,
+                          int level, int max_level, uint16_t fill_col)
 {
-    static const char * const level_names[] = { "MUTE", "25%", "50%", "75%", "100%" };
-
-    int level = (int)odroid_audio_volume_get();
-    level = (level + 1) % ODROID_VOLUME_LEVEL_COUNT;
-    odroid_audio_volume_set(level);
-    odroid_settings_Volume_set(level);
-
-    int timeout = 25;
-    uint16_t *fb = gen_rgb565;
-    if (!fb) return;
-
-    odroid_gamepad_state prev;
-    odroid_input_gamepad_read(&prev);
-
-    /* Debounce */
-    for (int i = 0; i < 100; i++) {
-        odroid_gamepad_state tmp;
-        odroid_input_gamepad_read(&tmp);
-        if (!tmp.values[ODROID_INPUT_VOLUME]) break;
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    odroid_input_gamepad_read(&prev);
-
-    int fw = (screen_width == 256) ? 256 : 320;
-    int fh = (int)screen_height;
-
-    while (timeout > 0) {
-        /* Redraw current frame as background */
-        gen_convert_frame(gen_fb[gen_fb_write], fb, gen_palette, fw, fh);
-
-        int box_w = 140, box_h = 34;
-        int box_x = (fw - box_w) / 2;
-        int box_y = 4;
-
-        /* Dark background + border */
-        for (int r = box_y; r < box_y + box_h && r < fh; r++)
-            for (int c = box_x; c < box_x + box_w && c < fw; c++)
-                fb[r * fw + c] = DCOL_BLACK;
-        for (int c = box_x; c < box_x + box_w; c++) {
-            if (box_y < fh) fb[box_y * fw + c] = DCOL_WHITE;
-            if (box_y + box_h - 1 < fh) fb[(box_y + box_h - 1) * fw + c] = DCOL_WHITE;
-        }
-        for (int r = box_y; r < box_y + box_h && r < fh; r++) {
-            fb[r * fw + box_x] = DCOL_WHITE;
-            fb[r * fw + box_x + box_w - 1] = DCOL_WHITE;
-        }
-
-        char title[32];
-        snprintf(title, sizeof(title), "VOL %s", level_names[level]);
-        menu_draw_str(fb, fw, box_x + 8, box_y + 4, fh, title, DCOL_YELLOW);
-
-        /* Volume bar */
-        int bar_x = box_x + 6, bar_y = box_y + 16;
-        int bar_w = box_w - 12, bar_h = 10;
-        for (int r = bar_y; r < bar_y + bar_h && r < fh; r++)
-            for (int c = bar_x; c < bar_x + bar_w && c < fw; c++)
-                fb[r * fw + c] = 0x2104;
-        if (level > 0) {
-            int fill = (bar_w * level) / (ODROID_VOLUME_LEVEL_COUNT - 1);
-            uint16_t bar_col = (level <= 1) ? 0x07E0 : (level <= 3) ? 0x07FF : DCOL_YELLOW;
-            for (int r = bar_y; r < bar_y + bar_h && r < fh; r++)
-                for (int c = bar_x; c < bar_x + fill && c < fw; c++)
-                    fb[r * fw + c] = bar_col;
-        }
-
-        ili9341_write_frame_rgb565_custom(fb, fw, fh, 2.0f, false);
-
-        vTaskDelay(pdMS_TO_TICKS(80));
-        odroid_gamepad_state state;
-        odroid_input_gamepad_read(&state);
-
-        if (state.values[ODROID_INPUT_LEFT] && !prev.values[ODROID_INPUT_LEFT]) {
-            if (level > 0) level--;
-            odroid_audio_volume_set(level);
-            odroid_settings_Volume_set(level);
-            timeout = 25;
-        }
-        if (state.values[ODROID_INPUT_RIGHT] && !prev.values[ODROID_INPUT_RIGHT]) {
-            if (level < ODROID_VOLUME_LEVEL_COUNT - 1) level++;
-            odroid_audio_volume_set(level);
-            odroid_settings_Volume_set(level);
-            timeout = 25;
-        }
-        if (state.values[ODROID_INPUT_VOLUME] && !prev.values[ODROID_INPUT_VOLUME]) {
-            level = (level + 1) % ODROID_VOLUME_LEVEL_COUNT;
-            odroid_audio_volume_set(level);
-            odroid_settings_Volume_set(level);
-            timeout = 25;
-        }
-        if ((state.values[ODROID_INPUT_A] && !prev.values[ODROID_INPUT_A]) ||
-            (state.values[ODROID_INPUT_B] && !prev.values[ODROID_INPUT_B])) {
-            break;
-        }
-
-        prev = state;
-        timeout--;
-    }
+    for (int r = y; r < y + h && r < fh; r++)
+        for (int c = x; c < x + w && c < stride; c++)
+            fb[r * stride + c] = 0x2104;
+    if (max_level <= 0 || level <= 0) return;
+    int fill = (w * level) / max_level;
+    for (int r = y; r < y + h && r < fh; r++)
+        for (int c = x; c < x + fill && c < stride; c++)
+            fb[r * stride + c] = fill_col;
 }
 
-/* ─── In-game menu (same pattern as SNES) ──────────────────────── */
-static bool genesis_show_menu(void)
+enum {
+    GEN_MENU_RESUME = 0,
+    GEN_MENU_SAVE,
+    GEN_MENU_LOAD,
+    GEN_MENU_VOLUME,
+    GEN_MENU_BRIGHT,
+    GEN_MENU_EXIT,
+    GEN_MENU_COUNT
+};
+
+/* ─── In-game menu ─────────────────────────────────────────────── */
+static bool genesis_show_menu(int initial_sel)
 {
     uint16_t *fb = gen_rgb565;
     if (!fb) return false;
@@ -592,10 +510,18 @@ static bool genesis_show_menu(void)
     int fw = (screen_width == 256) ? 256 : 320;
     int fh = (int)screen_height;
 
-    int sel = 0;
+    int sel = (initial_sel >= 0 && initial_sel < GEN_MENU_COUNT) ? initial_sel : 0;
     bool has_save = genesis_check_save_exists();
-    const int ITEMS = 4;
-    const char *labels[] = { "RESUME", "SAVE STATE", "LOAD STATE", "EXIT GAME" };
+    const int ITEMS = GEN_MENU_COUNT;
+    const char *labels[] = {
+        "RESUME", "SAVE STATE", "LOAD STATE",
+        "VOLUME", "BRIGHTNESS", "EXIT GAME"
+    };
+
+    int volume = (int)odroid_audio_volume_get();
+    int bright = odroid_settings_Backlight_get();
+    if (bright < 0) bright = 0;
+    if (bright > 9) bright = 9;
 
     odroid_gamepad_state prev;
     odroid_input_gamepad_read(&prev);
@@ -616,7 +542,7 @@ static bool genesis_show_menu(void)
         /* Redraw current frame as background */
         gen_convert_frame(gen_fb[gen_fb_write], fb, gen_palette, fw, fh);
 
-        int box_w = 140, box_h = 18 + ITEMS * 14;
+        int box_w = 180, box_h = 18 + ITEMS * 14;
         int box_x = (fw - box_w) / 2;
         int box_y = (fh - box_h) / 2;
 
@@ -637,7 +563,7 @@ static bool genesis_show_menu(void)
 
         /* Menu items */
         for (int i = 0; i < ITEMS; i++) {
-            bool greyed = (i == 2 && !has_save);
+            bool greyed = (i == GEN_MENU_LOAD && !has_save);
             uint16_t color = greyed ? 0x4208 : (i == sel) ? DCOL_GREEN : DCOL_WHITE;
             int ty = box_y + 10 + i * 14;
             int tx = box_x + 20;
@@ -649,6 +575,18 @@ static bool genesis_show_menu(void)
             }
 
             menu_draw_str(fb, fw, tx, ty, fh, labels[i], color);
+
+            /* Level bar for VOLUME / BRIGHTNESS rows */
+            if (i == GEN_MENU_VOLUME || i == GEN_MENU_BRIGHT) {
+                int bar_w = 70, bar_h = 6;
+                int bar_x = box_x + box_w - bar_w - 8;
+                int bar_y = ty + 1;
+                int lvl = (i == GEN_MENU_VOLUME) ? volume : bright;
+                int maxl = (i == GEN_MENU_VOLUME)
+                             ? (ODROID_VOLUME_LEVEL_COUNT - 1) : 9;
+                uint16_t col = (i == sel) ? DCOL_GREEN : DCOL_YELLOW;
+                menu_draw_bar(fb, fw, fh, bar_x, bar_y, bar_w, bar_h, lvl, maxl, col);
+            }
         }
 
         if (status_msg && status_timeout > 0) {
@@ -667,9 +605,34 @@ static bool genesis_show_menu(void)
             sel = (sel - 1 + ITEMS) % ITEMS;
         if (gp.values[ODROID_INPUT_DOWN] && !prev.values[ODROID_INPUT_DOWN])
             sel = (sel + 1) % ITEMS;
+
+        /* LEFT / RIGHT adjust the current row's value (VOLUME or BRIGHTNESS) */
+        if (gp.values[ODROID_INPUT_LEFT] && !prev.values[ODROID_INPUT_LEFT]) {
+            if (sel == GEN_MENU_VOLUME && volume > 0) {
+                volume--;
+                odroid_audio_volume_set(volume);
+                odroid_settings_Volume_set(volume);
+            } else if (sel == GEN_MENU_BRIGHT && bright > 0) {
+                bright--;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
+        if (gp.values[ODROID_INPUT_RIGHT] && !prev.values[ODROID_INPUT_RIGHT]) {
+            if (sel == GEN_MENU_VOLUME && volume < ODROID_VOLUME_LEVEL_COUNT - 1) {
+                volume++;
+                odroid_audio_volume_set(volume);
+                odroid_settings_Volume_set(volume);
+            } else if (sel == GEN_MENU_BRIGHT && bright < 9) {
+                bright++;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
+
         if (gp.values[ODROID_INPUT_A] && !prev.values[ODROID_INPUT_A]) {
-            if (sel == 0) return false;  /* Resume */
-            if (sel == 1) {              /* Save State */
+            if (sel == GEN_MENU_RESUME) return false;
+            if (sel == GEN_MENU_SAVE) {
                 if (genesis_do_save_state()) {
                     status_msg = "SAVED OK";
                     status_color = DCOL_GREEN;
@@ -680,7 +643,7 @@ static bool genesis_show_menu(void)
                 }
                 status_timeout = 15;
             }
-            if (sel == 2 && has_save) {  /* Load State */
+            if (sel == GEN_MENU_LOAD && has_save) {
                 if (genesis_do_load_state()) {
                     return false;
                 } else {
@@ -689,7 +652,17 @@ static bool genesis_show_menu(void)
                     status_timeout = 15;
                 }
             }
-            if (sel == 3) return true;   /* Exit */
+            if (sel == GEN_MENU_VOLUME) {
+                volume = (volume + 1) % ODROID_VOLUME_LEVEL_COUNT;
+                odroid_audio_volume_set(volume);
+                odroid_settings_Volume_set(volume);
+            }
+            if (sel == GEN_MENU_BRIGHT) {
+                bright = (bright + 1) % 10;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+            if (sel == GEN_MENU_EXIT) return true;
         }
         if (gp.values[ODROID_INPUT_MENU] && !prev.values[ODROID_INPUT_MENU])
             return false;
@@ -791,20 +764,8 @@ static void genesis_render_overlay_text(uint16_t *buf, int pw, int ph,
     }
 }
 
-static void genesis_init_sidebar_buttons(void)
+static void genesis_init_hud_buffers(void)
 {
-    for (int b = 0; b < 2; b++) {
-        const int pw = s_sidebar_btns[b].pw, ph = s_sidebar_btns[b].ph;
-
-        s_sidebar_buf[b] = (uint16_t *)heap_caps_aligned_calloc(
-            64, pw * ph, sizeof(uint16_t),
-            MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
-        if (!s_sidebar_buf[b]) { ESP_LOGE(TAG, "Sidebar buf alloc failed b=%d", b); continue; }
-
-        genesis_render_overlay_text(s_sidebar_buf[b], pw, ph,
-                                    s_sidebar_btns[b].text, 3);
-    }
-
     /* HUD overlay buffers — rendered lazily in video task when values change */
     s_fps_buf = (uint16_t *)heap_caps_aligned_calloc(
         64, HUD_PW * HUD_PH, sizeof(uint16_t),
@@ -817,6 +778,23 @@ static void genesis_init_sidebar_buttons(void)
     }
     s_last_fps_shown = -1;
     s_last_bat_shown = -1;
+}
+
+static void genesis_init_sidebar_buttons(void)
+{
+    /* Sidebar MENU/VOL labels disabled — function kept only to avoid deleting
+     * the render code, which is still useful for reference. */
+    for (int b = 0; b < 2; b++) {
+        const int pw = s_sidebar_btns[b].pw, ph = s_sidebar_btns[b].ph;
+
+        s_sidebar_buf[b] = (uint16_t *)heap_caps_aligned_calloc(
+            64, pw * ph, sizeof(uint16_t),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        if (!s_sidebar_buf[b]) { ESP_LOGE(TAG, "Sidebar buf alloc failed b=%d", b); continue; }
+
+        genesis_render_overlay_text(s_sidebar_buf[b], pw, ph,
+                                    s_sidebar_btns[b].text, 3);
+    }
 }
 
 static void genesis_blit_sidebar_buttons(void)
@@ -1063,8 +1041,13 @@ void genesis_run(const char *rom_path)
     odroid_audio_init(audio_rate);
     ESP_LOGI(TAG, "Audio sample rate: %d Hz", audio_rate);
 
-    /* ── Pre-render sidebar buttons ── */
-    genesis_init_sidebar_buttons();
+    /* Sidebar MENU/VOL button labels disabled (menu opens via START+SELECT).
+     * Clear the LCD so any residual labels from a previous firmware are wiped. */
+    (void)genesis_init_sidebar_buttons;
+    st7701_lcd_fill_screen(0x0000);
+
+    /* HUD (FPS / battery) buffers still needed */
+    genesis_init_hud_buffers();
 
     /* Genesis 6-button pad needs X/Y as face buttons.
      * MENU and VOLUME are handled by the touchscreen shoulder zones. */
@@ -1127,15 +1110,19 @@ void genesis_run(const char *rom_path)
         odroid_gamepad_state gp;
         odroid_input_gamepad_read(&gp);
 
+        bool open_menu = false;
+        int menu_sel = 0;
         if (gp.values[ODROID_INPUT_VOLUME] && !gp_prev.values[ODROID_INPUT_VOLUME]) {
-            genesis_show_volume();
-            fps_timer = esp_timer_get_time();
-            frame_timer = esp_timer_get_time();
-            frame_no = 0;
+            open_menu = true;
+            menu_sel = GEN_MENU_VOLUME;
+        }
+        if (gp.values[ODROID_INPUT_MENU] && !gp_prev.values[ODROID_INPUT_MENU]) {
+            open_menu = true;
+            menu_sel = GEN_MENU_RESUME;
         }
 
-        if (gp.values[ODROID_INPUT_MENU] && !gp_prev.values[ODROID_INPUT_MENU]) {
-            if (genesis_show_menu()) {
+        if (open_menu) {
+            if (genesis_show_menu(menu_sel)) {
                 genesis_quit_flag = true;
                 break;
             }

@@ -337,17 +337,42 @@ static void hn_fill_rect(uint16_t *fb, int x, int y, int w, int h, uint16_t colo
 /* ===================================================================
  * In-game menu
  * =================================================================== */
-enum HnMenuChoice { HN_MENU_RESUME = 0, HN_MENU_SAVE, HN_MENU_LOAD, HN_MENU_EXIT };
+enum HnMenuChoice {
+    HN_MENU_RESUME = 0,
+    HN_MENU_SAVE,
+    HN_MENU_LOAD,
+    HN_MENU_VOLUME,
+    HN_MENU_BRIGHT,
+    HN_MENU_EXIT,
+    HN_MENU_COUNT
+};
 
-static int show_handy_menu(void)
+static void hn_draw_bar(uint16_t *fb, int x, int y, int w, int h,
+                        int level, int max_level, uint16_t fill_col)
+{
+    hn_fill_rect(fb, x, y, w, h, 0x2108);
+    if (max_level > 0 && level > 0) {
+        int fill_w = (w * level) / max_level;
+        hn_fill_rect(fb, x, y, fill_w, h, fill_col);
+    }
+}
+
+static int show_handy_menu(int initial_choice)
 {
     uint16_t *menu_fb = (uint16_t *)heap_caps_malloc(
         DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     if (!menu_fb) return HN_MENU_RESUME;
 
-    const char *options[] = {"Resume Game", "Save State", "Load State", "Exit Game"};
-    const int count = 4;
-    int selected = 0;
+    const char *options[] = {
+        "Resume Game", "Save State", "Load State",
+        "Volume", "Brightness", "Exit Game"
+    };
+    const int count = HN_MENU_COUNT;
+    int selected = (initial_choice >= 0 && initial_choice < count) ? initial_choice : 0;
+
+    int bright = odroid_settings_Backlight_get();
+    if (bright < 0) bright = 0;
+    if (bright > 9) bright = 9;
 
     odroid_gamepad_state prev;
     odroid_input_gamepad_read(&prev);
@@ -357,7 +382,7 @@ static int show_handy_menu(void)
         /* Black background */
         hn_fill_rect(menu_fb, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, 0x0000);
 
-        int box_w = 160;
+        int box_w = 180;
         int box_h = 20 + count * 14 + 10;
         int box_x = (DISPLAY_WIDTH - box_w) / 2;
         int box_y = (DISPLAY_HEIGHT - box_h) / 2;
@@ -381,6 +406,15 @@ static int show_handy_menu(void)
             if (i == selected)
                 hn_draw_char(menu_fb, box_x + 6, oy, '>', 0xFFE0);
             hn_draw_string(menu_fb, ox, oy, options[i], color);
+
+            if (i == HN_MENU_VOLUME || i == HN_MENU_BRIGHT) {
+                int bar_w = 70, bar_h = 6;
+                int bar_x = box_x + box_w - bar_w - 8;
+                int bar_y = oy + 1;
+                int lvl  = (i == HN_MENU_VOLUME) ? volume_level : bright;
+                int maxl = (i == HN_MENU_VOLUME) ? 4 : 9;
+                hn_draw_bar(menu_fb, bar_x, bar_y, bar_w, bar_h, lvl, maxl, 0xFFE0);
+            }
         }
 
         ili9341_write_frame_rgb565(menu_fb);
@@ -392,8 +426,43 @@ static int show_handy_menu(void)
             selected = (selected + 1) % count;
         if (!prev.values[ODROID_INPUT_UP] && state.values[ODROID_INPUT_UP])
             selected = (selected - 1 + count) % count;
-        if (!prev.values[ODROID_INPUT_A] && state.values[ODROID_INPUT_A])
-            break;
+
+        if (!prev.values[ODROID_INPUT_LEFT] && state.values[ODROID_INPUT_LEFT]) {
+            if (selected == HN_MENU_VOLUME && volume_level > 0) {
+                volume_level--;
+                odroid_audio_volume_set(volume_level);
+                odroid_settings_Volume_set(volume_level);
+            } else if (selected == HN_MENU_BRIGHT && bright > 0) {
+                bright--;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
+        if (!prev.values[ODROID_INPUT_RIGHT] && state.values[ODROID_INPUT_RIGHT]) {
+            if (selected == HN_MENU_VOLUME && volume_level < 4) {
+                volume_level++;
+                odroid_audio_volume_set(volume_level);
+                odroid_settings_Volume_set(volume_level);
+            } else if (selected == HN_MENU_BRIGHT && bright < 9) {
+                bright++;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
+
+        if (!prev.values[ODROID_INPUT_A] && state.values[ODROID_INPUT_A]) {
+            if (selected == HN_MENU_VOLUME) {
+                volume_level = (volume_level + 1) % 5;
+                odroid_audio_volume_set(volume_level);
+                odroid_settings_Volume_set(volume_level);
+            } else if (selected == HN_MENU_BRIGHT) {
+                bright = (bright + 1) % 10;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            } else {
+                break;
+            }
+        }
         if (!prev.values[ODROID_INPUT_B] && state.values[ODROID_INPUT_B]) {
             selected = HN_MENU_RESUME;
             break;
@@ -490,9 +559,22 @@ static void hn_process_input(void)
 
     hn_lynx->SetButtonData(buttons);
 
-    /* MENU button → in-game menu */
+    /* MENU / VOLUME button → in-game menu */
     static bool prev_menu = false;
-    if (state.values[ODROID_INPUT_MENU] && !prev_menu)
+    static bool prev_vol = false;
+    bool open_menu = false;
+    int initial_choice = HN_MENU_RESUME;
+    if (state.values[ODROID_INPUT_MENU] && !prev_menu) {
+        open_menu = true;
+        initial_choice = HN_MENU_RESUME;
+    } else if (state.values[ODROID_INPUT_VOLUME] && !prev_vol) {
+        open_menu = true;
+        initial_choice = HN_MENU_VOLUME;
+    }
+    prev_menu = state.values[ODROID_INPUT_MENU];
+    prev_vol  = state.values[ODROID_INPUT_VOLUME];
+
+    if (open_menu)
     {
         /* Stop video task */
         if (hn_videoTaskIsRunning) {
@@ -504,7 +586,7 @@ static void hn_process_input(void)
             while (hn_videoTaskIsRunning && --timeout > 0) vTaskDelay(1);
         }
 
-        int choice = show_handy_menu();
+        int choice = show_handy_menu(initial_choice);
         switch (choice) {
             case HN_MENU_SAVE:
                 handy_save_state();
@@ -514,7 +596,6 @@ static void hn_process_input(void)
                 break;
             case HN_MENU_EXIT:
                 hn_exitRequested = true;
-                prev_menu = state.values[ODROID_INPUT_MENU];
                 return;
             default:
                 break;
@@ -527,16 +608,6 @@ static void hn_process_input(void)
             xTaskCreatePinnedToCore(hn_videoTask, "hn_vidTask", 4096, NULL, 5, &hn_videoTaskHandle, 1);
         }
     }
-    prev_menu = state.values[ODROID_INPUT_MENU];
-
-    /* VOLUME button */
-    static bool prev_vol = false;
-    if (state.values[ODROID_INPUT_VOLUME] && !prev_vol) {
-        volume_level = (volume_level + 1) % 5;
-        odroid_audio_volume_set(volume_level);
-        volume_show_frames = 60;
-    }
-    prev_vol = state.values[ODROID_INPUT_VOLUME];
 }
 
 /* ===================================================================

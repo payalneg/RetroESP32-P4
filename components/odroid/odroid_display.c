@@ -78,6 +78,21 @@ static void backlight_init(void)
     ESP_LOGI(TAG, "Backlight LEDC initialized on GPIO %d", BL_GPIO);
 }
 
+/* 10 brightness levels, 10%..100% */
+static const int s_brightness_pct[10] = {10,20,30,40,50,60,70,80,90,100};
+
+void odroid_display_set_backlight(int level)
+{
+    if (!s_backlight_init) return;
+    if (level < 0) level = 0;
+    if (level > 9) level = 9;
+    int duty = (int)((int64_t)BL_DUTY_MAX * s_brightness_pct[level] / 100);
+    if (duty < 1) duty = 1;
+    if (duty > BL_DUTY_MAX) duty = BL_DUTY_MAX;
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, BL_LEDC_CH, duty);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, BL_LEDC_CH);
+}
+
 /* ─── Pre-allocated PPA output buffer (rotate+scale) ──────────── */
 /* Max PPA output: 480×800 (full LCD). Actual size depends on scale factors. */
 #define PPA_OUT_MAX_W  480

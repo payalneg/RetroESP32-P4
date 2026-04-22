@@ -68,7 +68,13 @@ char* odroid_util_GetFileNameWithoutExtension(const char* path)
 
 int32_t odroid_settings_Volume_get(void)
 {
-    return nvs_get_i32_default("Volume", 4);
+    int32_t v = nvs_get_i32_default("Volume", 15);
+    /* Migrate old 5-level scale (0..4) → new 21-level scale (0..20):
+     * old 4 = 100% → new 20, old 3 = 75% → 15, etc. */
+    if (v <= 4) v *= 5;
+    if (v < 0) v = 0;
+    if (v > 20) v = 20;
+    return v;
 }
 
 void odroid_settings_Volume_set(int32_t value)

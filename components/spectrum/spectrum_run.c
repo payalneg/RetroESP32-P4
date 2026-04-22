@@ -153,21 +153,7 @@ static int zx_volume_level = 3;
 static int zx_volume_show_frames = 0;
 static const char *zx_vol_labels[] = { "MUTE", "25%", "50%", "75%", "100%" };
 
-static void zx_show_volume_overlay(uint16_t *fb) {
-    if (zx_volume_show_frames <= 0) return;
-    zx_volume_show_frames--;
-    int bx = (ZX_FB_WIDTH - 100) / 2, by = 4;
-    for (int y = by; y < by + 20; y++)
-        for (int x = bx; x < bx + 100; x++)
-            fb[y * ZX_FB_WIDTH + x] = 0x0000;
-    char label[16];
-    snprintf(label, sizeof(label), "VOL: %s", zx_vol_labels[zx_volume_level]);
-    zx_draw_string(fb, bx + 4, by + 7, label, 0xFFFF);
-    int filled = zx_volume_level * 20;
-    for (int y = by + 2; y < by + 5; y++)
-        for (int x = bx + 4; x < bx + 4 + filled; x++)
-            fb[y * ZX_FB_WIDTH + x] = 0x07E0;
-}
+/* Volume overlay removed — volume adjusted inside the in-game menu */
 
 static void zx_apply_volume(void) {
     static const int vols[] = { 0, 25, 50, 75, 100 };
@@ -307,7 +293,40 @@ static void zx_video_task(void *arg)
 #define ZX_MENU_RELOAD    3
 #define ZX_MENU_OVERWRITE 4
 #define ZX_MENU_DELETE    5
-#define ZX_MENU_EXIT      6
+#define ZX_MENU_VOLUME    6
+#define ZX_MENU_BRIGHT    7
+#define ZX_MENU_EXIT      8
+
+static void zx_menu_draw_bar(uint16_t *fb, int x, int y, int w, int h,
+                             int level, int max_level, uint16_t fill_col)
+{
+    for (int ry = y; ry < y + h && ry < ZX_FB_HEIGHT; ry++)
+        for (int rx = x; rx < x + w && rx < ZX_FB_WIDTH; rx++)
+            fb[ry * ZX_FB_WIDTH + rx] = 0x2108;
+    if (max_level > 0 && level > 0) {
+        int fill_w = (w * level) / max_level;
+        for (int ry = y; ry < y + h && ry < ZX_FB_HEIGHT; ry++)
+            for (int rx = x; rx < x + fill_w && rx < ZX_FB_WIDTH; rx++)
+                fb[ry * ZX_FB_WIDTH + rx] = fill_col;
+    }
+}
+
+static void zx_build_menu(const char *labels[], int ids[], int *count, bool has_save)
+{
+    int n = 0;
+    labels[n] = "Resume Game";    ids[n] = ZX_MENU_RESUME;    n++;
+    labels[n] = "Restart Game";   ids[n] = ZX_MENU_RESTART;   n++;
+    labels[n] = "Save Game";      ids[n] = ZX_MENU_SAVE;      n++;
+    if (has_save) {
+        labels[n] = "Reload Game";    ids[n] = ZX_MENU_RELOAD;    n++;
+        labels[n] = "Overwrite Save"; ids[n] = ZX_MENU_OVERWRITE; n++;
+        labels[n] = "Delete Save";    ids[n] = ZX_MENU_DELETE;    n++;
+    }
+    labels[n] = "Volume";        ids[n] = ZX_MENU_VOLUME;    n++;
+    labels[n] = "Brightness";    ids[n] = ZX_MENU_BRIGHT;    n++;
+    labels[n] = "Exit Game";     ids[n] = ZX_MENU_EXIT;      n++;
+    *count = n;
+}
 
 static const char *zx_rom_path_saved;  /* set at start of spectrum_run() */
 
@@ -320,26 +339,22 @@ static bool zx_delete_save(void) {
     return false;
 }
 
-static int zx_show_menu(uint16_t *fb) {
+static int zx_show_menu(uint16_t *fb, int initial_id) {
     bool has_save = zx_save_exists();
 
-    /* Build option list dynamically */
-    const char *labels[8];
-    int ids[8];
+    const char *labels[12];
+    int ids[12];
     int n = 0;
-
-    labels[n] = "Resume Game";    ids[n] = ZX_MENU_RESUME;    n++;
-    labels[n] = "Restart Game";   ids[n] = ZX_MENU_RESTART;   n++;
-    labels[n] = "Save Game";      ids[n] = ZX_MENU_SAVE;      n++;
-    if (has_save) {
-        labels[n] = "Reload Game";    ids[n] = ZX_MENU_RELOAD;    n++;
-        labels[n] = "Overwrite Save"; ids[n] = ZX_MENU_OVERWRITE; n++;
-        labels[n] = "Delete Save";    ids[n] = ZX_MENU_DELETE;    n++;
-    }
-    labels[n] = "Exit Game";     ids[n] = ZX_MENU_EXIT;      n++;
+    zx_build_menu(labels, ids, &n, has_save);
 
     int sel = 0;
-    int bw = 160, bh = n * 18 + 20;
+    for (int i = 0; i < n; i++) if (ids[i] == initial_id) { sel = i; break; }
+
+    int bright = odroid_settings_Backlight_get();
+    if (bright < 0) bright = 0;
+    if (bright > 9) bright = 9;
+
+    int bw = 180, bh = n * 18 + 20;
     int bx = (ZX_FB_WIDTH - bw) / 2;
     int by = (ZX_FB_HEIGHT - bh) / 2;
 
@@ -374,6 +389,16 @@ static int zx_show_menu(uint16_t *fb) {
                 fb[iy * ZX_FB_WIDTH + cx] = 0x0000;
             if (i == sel) zx_draw_char(fb, bx + 8, iy, '>', 0xFFE0);
             zx_draw_string(fb, bx + 20, iy, labels[i], color);
+
+            if (ids[i] == ZX_MENU_VOLUME || ids[i] == ZX_MENU_BRIGHT) {
+                int bar_w = 70, bar_h = 6;
+                int bar_x = bx + bw - bar_w - 8;
+                int bar_y = iy + 1;
+                int lvl  = (ids[i] == ZX_MENU_VOLUME) ? zx_volume_level : bright;
+                int maxl = (ids[i] == ZX_MENU_VOLUME)
+                             ? (ODROID_VOLUME_LEVEL_COUNT - 1) : 9;
+                zx_menu_draw_bar(fb, bar_x, bar_y, bar_w, bar_h, lvl, maxl, 0xFFE0);
+            }
         }
 
         /* Flash message */
@@ -407,6 +432,36 @@ static int zx_show_menu(uint16_t *fb) {
                 odroid_input_gamepad_read(&state);
             }
         }
+        if (state.values[ODROID_INPUT_LEFT]) {
+            if (ids[sel] == ZX_MENU_VOLUME && zx_volume_level > 0) {
+                zx_volume_level--;
+                zx_apply_volume();
+                odroid_settings_Volume_set(zx_volume_level);
+            } else if (ids[sel] == ZX_MENU_BRIGHT && bright > 0) {
+                bright--;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+            while (state.values[ODROID_INPUT_LEFT]) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+                odroid_input_gamepad_read(&state);
+            }
+        }
+        if (state.values[ODROID_INPUT_RIGHT]) {
+            if (ids[sel] == ZX_MENU_VOLUME && zx_volume_level < ODROID_VOLUME_LEVEL_COUNT - 1) {
+                zx_volume_level++;
+                zx_apply_volume();
+                odroid_settings_Volume_set(zx_volume_level);
+            } else if (ids[sel] == ZX_MENU_BRIGHT && bright < 9) {
+                bright++;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+            while (state.values[ODROID_INPUT_RIGHT]) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+                odroid_input_gamepad_read(&state);
+            }
+        }
         if (state.values[ODROID_INPUT_A] || state.values[ODROID_INPUT_START]) {
             while (state.values[ODROID_INPUT_A] || state.values[ODROID_INPUT_START]) {
                 vTaskDelay(pdMS_TO_TICKS(20));
@@ -426,15 +481,7 @@ static int zx_show_menu(uint16_t *fb) {
                     zx_SaveState();
                     if (!has_save) {
                         has_save = true;
-                        /* Rebuild with save-dependent options */
-                        n = 0;
-                        labels[n] = "Resume Game";    ids[n] = ZX_MENU_RESUME;    n++;
-                        labels[n] = "Restart Game";   ids[n] = ZX_MENU_RESTART;   n++;
-                        labels[n] = "Save Game";      ids[n] = ZX_MENU_SAVE;      n++;
-                        labels[n] = "Reload Game";    ids[n] = ZX_MENU_RELOAD;    n++;
-                        labels[n] = "Overwrite Save"; ids[n] = ZX_MENU_OVERWRITE; n++;
-                        labels[n] = "Delete Save";    ids[n] = ZX_MENU_DELETE;    n++;
-                        labels[n] = "Exit Game";      ids[n] = ZX_MENU_EXIT;      n++;
+                        zx_build_menu(labels, ids, &n, has_save);
                     }
                     flash_msg = "Saved!";
                     flash_timer = 15;
@@ -453,18 +500,25 @@ static int zx_show_menu(uint16_t *fb) {
                 case ZX_MENU_DELETE:
                     if (zx_delete_save()) {
                         has_save = false;
-                        /* Rebuild without save-dependent options */
-                        n = 0;
-                        labels[n] = "Resume Game";    ids[n] = ZX_MENU_RESUME;    n++;
-                        labels[n] = "Restart Game";   ids[n] = ZX_MENU_RESTART;   n++;
-                        labels[n] = "Save Game";      ids[n] = ZX_MENU_SAVE;      n++;
-                        labels[n] = "Exit Game";      ids[n] = ZX_MENU_EXIT;      n++;
+                        zx_build_menu(labels, ids, &n, has_save);
                         if (sel >= n) sel = n - 1;
                         flash_msg = "Deleted!";
                     } else {
                         flash_msg = "Error!";
                     }
                     flash_timer = 15;
+                    break;
+
+                case ZX_MENU_VOLUME:
+                    zx_volume_level = (zx_volume_level + 1) % ODROID_VOLUME_LEVEL_COUNT;
+                    zx_apply_volume();
+                    odroid_settings_Volume_set(zx_volume_level);
+                    break;
+
+                case ZX_MENU_BRIGHT:
+                    bright = (bright + 1) % 10;
+                    odroid_settings_Backlight_set(bright);
+                    odroid_display_set_backlight(bright);
                     break;
 
                 case ZX_MENU_EXIT:
@@ -621,8 +675,7 @@ void spectrum_run(const char *rom_path)
             uint16_t *dst = lcdfb[lcdfb_write_idx];
             memcpy(dst, sp_framebuffer, ZX_FB_WIDTH * ZX_FB_HEIGHT * 2);
 
-            /* Volume overlay */
-            zx_show_volume_overlay(dst);
+            /* Volume overlay — removed, volume now adjusted in-menu */
 
             /* Virtual keyboard overlay */
             zx_draw_vkb(dst);
@@ -649,7 +702,7 @@ void spectrum_run(const char *rom_path)
             memcpy(mfb, sp_framebuffer, ZX_FB_WIDTH * ZX_FB_HEIGHT * 2);
             /* No byte-swap needed — PPA does it in hardware */
 
-            int choice = zx_show_menu(mfb);
+            int choice = zx_show_menu(mfb, ZX_MENU_RESUME);
 
             switch (choice) {
                 case ZX_MENU_RESUME:

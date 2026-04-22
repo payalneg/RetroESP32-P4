@@ -17,10 +17,10 @@
 
 static const char *TAG = "odroid_audio";
 static int s_sample_rate = 16000;
-static odroid_volume_level s_volume_level = ODROID_VOLUME_LEVEL3;
+static odroid_volume_level s_volume_level = ODROID_VOLUME_LEVEL_DEFAULT;
 
-/* Volume table: software attenuation factors × 1000 */
-static const int volume_table[ODROID_VOLUME_LEVEL_COUNT] = {0, 125, 250, 500, 1000};
+/* Linear 5% step: software attenuation factor × 1000 = level * 50 */
+static inline int volume_factor_1000(int level) { return level * 50; }
 
 void odroid_audio_init(int sample_rate)
 {
@@ -34,7 +34,8 @@ void odroid_audio_init(int sample_rate)
 
     /* Restore persisted volume level. */
     odroid_volume_level level = (odroid_volume_level)odroid_settings_Volume_get();
-    if (level >= ODROID_VOLUME_LEVEL_COUNT) level = ODROID_VOLUME_LEVEL3;
+    if (level < 0 || level >= ODROID_VOLUME_LEVEL_COUNT)
+        level = ODROID_VOLUME_LEVEL_DEFAULT;
     s_volume_level = level;
     ESP_LOGI(TAG, "Audio init (compat): sample_rate=%d, vol=%d", sample_rate, level);
 }
@@ -76,7 +77,7 @@ void odroid_audio_submit(short *stereoAudioBuffer, int frameCount)
     int total_samples = frameCount * 2; /* stereo: L, R, L, R, ... */
 
     /* Apply software volume attenuation (integer math: vol_num/1000) */
-    int vol_num = volume_table[s_volume_level];
+    int vol_num = volume_factor_1000(s_volume_level);
     if (vol_num < 1000) {
         for (int i = 0; i < total_samples; ++i) {
             stereoAudioBuffer[i] = (short)(((int)stereoAudioBuffer[i] * vol_num) / 1000);

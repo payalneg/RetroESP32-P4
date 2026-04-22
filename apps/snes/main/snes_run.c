@@ -205,11 +205,7 @@ static void snes_video_task(void *arg)
         ili9341_write_frame_rgb565_custom(frame, SNES_FB_W, SNES_FB_H,
                                            2.0f, false);
 
-        /* Draw sidebar buttons once after the first frame clears borders */
-        if (sidebar_countdown > 0) {
-            snes_blit_sidebar_buttons();
-            sidebar_countdown--;
-        }
+        (void)sidebar_countdown;  /* sidebar labels disabled */
 
         xQueueReceive(vidQueue, &frame, portMAX_DELAY);
     }
@@ -372,121 +368,50 @@ static bool snes_do_load_state(void)
     return ok;
 }
 
-/* ─── Volume overlay ───────────────────────────────────────────── */
-static void snes_show_volume(void)
+/* Draw a horizontal fill bar inside the menu (VOL / BRI indicators). */
+static void menu_draw_bar(uint16_t *fb, int x, int y, int w, int h,
+                          int level, int max_level, uint16_t fill_col)
 {
-    static const char * const level_names[] = { "MUTE", "25%", "50%", "75%", "100%" };
-
-    int level = (int)odroid_audio_volume_get();
-    /* Cycle to next level on press */
-    level = (level + 1) % ODROID_VOLUME_LEVEL_COUNT;
-    odroid_audio_volume_set(level);
-    odroid_settings_Volume_set(level);
-
-    int timeout = 25;  /* ~2 s at 80 ms per poll */
-
-    uint16_t *fb = snes_fb[snes_fb_write];
-    if (!fb) return;
-
-    odroid_gamepad_state prev;
-    odroid_input_gamepad_read(&prev);
-
-    /* Debounce: wait for volume button release */
-    for (int i = 0; i < 100; i++) {
-        odroid_gamepad_state tmp;
-        odroid_input_gamepad_read(&tmp);
-        if (!tmp.values[ODROID_INPUT_VOLUME]) break;
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    odroid_input_gamepad_read(&prev);
-
-    while (timeout > 0) {
-        /* Draw overlay on the write framebuffer */
-        int box_w = 140, box_h = 34;
-        int box_x = (SNES_FB_W - box_w) / 2;
-        int box_y = 4;
-
-        /* Dark background + border */
-        for (int r = box_y; r < box_y + box_h && r < SNES_FB_H; r++)
-            for (int c = box_x; c < box_x + box_w && c < SNES_FB_W; c++)
-                fb[r * SNES_FB_W + c] = DCOL_BLACK;
-        for (int c = box_x; c < box_x + box_w; c++) {
-            if (box_y < SNES_FB_H) fb[box_y * SNES_FB_W + c] = DCOL_WHITE;
-            if (box_y + box_h - 1 < SNES_FB_H) fb[(box_y + box_h - 1) * SNES_FB_W + c] = DCOL_WHITE;
-        }
-        for (int r = box_y; r < box_y + box_h && r < SNES_FB_H; r++) {
-            fb[r * SNES_FB_W + box_x] = DCOL_WHITE;
-            fb[r * SNES_FB_W + box_x + box_w - 1] = DCOL_WHITE;
-        }
-
-        /* Title */
-        char title[32];
-        snprintf(title, sizeof(title), "VOL %s", level_names[level]);
-        menu_draw_str(fb, box_x + 8, box_y + 4, title, DCOL_YELLOW);
-
-        /* Volume bar */
-        int bar_x = box_x + 6;
-        int bar_y = box_y + 16;
-        int bar_w = box_w - 12;
-        int bar_h = 10;
-        for (int r = bar_y; r < bar_y + bar_h && r < SNES_FB_H; r++)
-            for (int c = bar_x; c < bar_x + bar_w && c < SNES_FB_W; c++)
-                fb[r * SNES_FB_W + c] = 0x2104; /* dark grey */
-        if (level > 0) {
-            int fill = (bar_w * level) / (ODROID_VOLUME_LEVEL_COUNT - 1);
-            uint16_t bar_col = (level <= 1) ? 0x07E0 : (level <= 3) ? 0x07FF : DCOL_YELLOW;
-            for (int r = bar_y; r < bar_y + bar_h && r < SNES_FB_H; r++)
-                for (int c = bar_x; c < bar_x + fill && c < SNES_FB_W; c++)
-                    fb[r * SNES_FB_W + c] = bar_col;
-        }
-
-        ili9341_write_frame_rgb565_custom(fb, SNES_FB_W, SNES_FB_H, 2.0f, false);
-
-        vTaskDelay(pdMS_TO_TICKS(80));
-        odroid_gamepad_state state;
-        odroid_input_gamepad_read(&state);
-
-        /* Left/right adjust volume while overlay is visible */
-        if (state.values[ODROID_INPUT_LEFT] && !prev.values[ODROID_INPUT_LEFT]) {
-            if (level > 0) level--;
-            odroid_audio_volume_set(level);
-            odroid_settings_Volume_set(level);
-            timeout = 25;
-        }
-        if (state.values[ODROID_INPUT_RIGHT] && !prev.values[ODROID_INPUT_RIGHT]) {
-            if (level < ODROID_VOLUME_LEVEL_COUNT - 1) level++;
-            odroid_audio_volume_set(level);
-            odroid_settings_Volume_set(level);
-            timeout = 25;
-        }
-        /* Another press of volume cycles forward */
-        if (state.values[ODROID_INPUT_VOLUME] && !prev.values[ODROID_INPUT_VOLUME]) {
-            level = (level + 1) % ODROID_VOLUME_LEVEL_COUNT;
-            odroid_audio_volume_set(level);
-            odroid_settings_Volume_set(level);
-            timeout = 25;
-        }
-        /* A or B dismisses immediately */
-        if ((state.values[ODROID_INPUT_A] && !prev.values[ODROID_INPUT_A]) ||
-            (state.values[ODROID_INPUT_B] && !prev.values[ODROID_INPUT_B])) {
-            break;
-        }
-
-        prev = state;
-        timeout--;
-    }
+    for (int r = y; r < y + h && r < SNES_FB_H; r++)
+        for (int c = x; c < x + w && c < SNES_FB_W; c++)
+            fb[r * SNES_FB_W + c] = 0x2104; /* dark grey */
+    if (max_level <= 0 || level <= 0) return;
+    int fill = (w * level) / max_level;
+    for (int r = y; r < y + h && r < SNES_FB_H; r++)
+        for (int c = x; c < x + fill && c < SNES_FB_W; c++)
+            fb[r * SNES_FB_W + c] = fill_col;
 }
 
-static bool snes_show_menu(void)
+enum {
+    SNES_MENU_RESUME = 0,
+    SNES_MENU_SAVE,
+    SNES_MENU_LOAD,
+    SNES_MENU_VOLUME,
+    SNES_MENU_BRIGHT,
+    SNES_MENU_EXIT,
+    SNES_MENU_COUNT
+};
+
+/* Show the in-game menu. initial_sel lets VOLUME button open straight on
+ * the VOLUME row. Returns true if user chose EXIT. */
+static bool snes_show_menu(int initial_sel)
 {
     /* Use the inactive framebuffer as scratch for menu drawing */
     uint16_t *fb = snes_fb[snes_fb_write];
     if (!fb) return false;
 
-    int sel = 0;
+    int sel = (initial_sel >= 0 && initial_sel < SNES_MENU_COUNT) ? initial_sel : 0;
     bool has_save = snes_check_save_exists();
-    const int ITEMS = 4;
-    const char *labels[] = { "RESUME", "SAVE STATE", "LOAD STATE", "EXIT GAME" };
+    const int ITEMS = SNES_MENU_COUNT;
+    const char *labels[] = {
+        "RESUME", "SAVE STATE", "LOAD STATE",
+        "VOLUME", "BRIGHTNESS", "EXIT GAME"
+    };
+
+    int volume   = (int)odroid_audio_volume_get();
+    int bright   = odroid_settings_Backlight_get();
+    if (bright < 0) bright = 0;
+    if (bright > 9) bright = 9;
 
     odroid_gamepad_state prev;
     odroid_input_gamepad_read(&prev);
@@ -505,7 +430,7 @@ static bool snes_show_menu(void)
     int status_timeout = 0;
 
     while (1) {
-        int box_w = 140, box_h = 18 + ITEMS * 14;
+        int box_w = 180, box_h = 18 + ITEMS * 14;
         int box_x = (SNES_FB_W - box_w) / 2;
         int box_y = (SNES_FB_H - box_h) / 2;
 
@@ -527,7 +452,7 @@ static bool snes_show_menu(void)
         /* Menu items with text */
         for (int i = 0; i < ITEMS; i++) {
             /* Grey out "LOAD STATE" if no save file exists */
-            bool greyed = (i == 2 && !has_save);
+            bool greyed = (i == SNES_MENU_LOAD && !has_save);
             uint16_t color = greyed ? 0x4208 : (i == sel) ? DCOL_GREEN : DCOL_WHITE;
             int ty = box_y + 10 + i * 14;
             int tx = box_x + 20;
@@ -540,6 +465,18 @@ static bool snes_show_menu(void)
             }
 
             menu_draw_str(fb, tx, ty, labels[i], color);
+
+            /* Draw VOLUME / BRIGHTNESS bar on the right side of the row */
+            if (i == SNES_MENU_VOLUME || i == SNES_MENU_BRIGHT) {
+                int bar_w = 70, bar_h = 6;
+                int bar_x = box_x + box_w - bar_w - 8;
+                int bar_y = ty + 1;
+                int lvl = (i == SNES_MENU_VOLUME) ? volume : bright;
+                int maxl = (i == SNES_MENU_VOLUME)
+                             ? (ODROID_VOLUME_LEVEL_COUNT - 1) : 9;
+                uint16_t col = (i == sel) ? DCOL_GREEN : DCOL_YELLOW;
+                menu_draw_bar(fb, bar_x, bar_y, bar_w, bar_h, lvl, maxl, col);
+            }
         }
 
         /* Draw status message if active */
@@ -560,9 +497,34 @@ static bool snes_show_menu(void)
             sel = (sel - 1 + ITEMS) % ITEMS;
         if (gp.values[ODROID_INPUT_DOWN] && !prev.values[ODROID_INPUT_DOWN])
             sel = (sel + 1) % ITEMS;
+
+        /* LEFT / RIGHT adjust the current row's value (VOLUME or BRIGHTNESS) */
+        if (gp.values[ODROID_INPUT_LEFT] && !prev.values[ODROID_INPUT_LEFT]) {
+            if (sel == SNES_MENU_VOLUME && volume > 0) {
+                volume--;
+                odroid_audio_volume_set(volume);
+                odroid_settings_Volume_set(volume);
+            } else if (sel == SNES_MENU_BRIGHT && bright > 0) {
+                bright--;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
+        if (gp.values[ODROID_INPUT_RIGHT] && !prev.values[ODROID_INPUT_RIGHT]) {
+            if (sel == SNES_MENU_VOLUME && volume < ODROID_VOLUME_LEVEL_COUNT - 1) {
+                volume++;
+                odroid_audio_volume_set(volume);
+                odroid_settings_Volume_set(volume);
+            } else if (sel == SNES_MENU_BRIGHT && bright < 9) {
+                bright++;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
+
         if (gp.values[ODROID_INPUT_A] && !prev.values[ODROID_INPUT_A]) {
-            if (sel == 0) return false;  /* Resume */
-            if (sel == 1) {              /* Save State */
+            if (sel == SNES_MENU_RESUME) return false;
+            if (sel == SNES_MENU_SAVE) {
                 if (snes_do_save_state()) {
                     status_msg = "SAVED OK";
                     status_color = DCOL_GREEN;
@@ -573,16 +535,27 @@ static bool snes_show_menu(void)
                 }
                 status_timeout = 15;
             }
-            if (sel == 2 && has_save) {  /* Load State */
+            if (sel == SNES_MENU_LOAD && has_save) {
                 if (snes_do_load_state()) {
-                    return false;  /* Resume with loaded state */
+                    return false;
                 } else {
                     status_msg = "LOAD FAILED";
                     status_color = DCOL_RED;
                     status_timeout = 15;
                 }
             }
-            if (sel == 3) return true;   /* Exit */
+            /* A on VOLUME / BRIGHTNESS acts like RIGHT (increment, cycle) */
+            if (sel == SNES_MENU_VOLUME) {
+                volume = (volume + 1) % ODROID_VOLUME_LEVEL_COUNT;
+                odroid_audio_volume_set(volume);
+                odroid_settings_Volume_set(volume);
+            }
+            if (sel == SNES_MENU_BRIGHT) {
+                bright = (bright + 1) % 10;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+            if (sel == SNES_MENU_EXIT) return true;
         }
         if (gp.values[ODROID_INPUT_MENU] && !prev.values[ODROID_INPUT_MENU])
             return false;
@@ -910,8 +883,10 @@ void snes_run(const char *rom_path)
     /* ── Initialize audio ── */
     odroid_audio_init(AUDIO_SAMPLE_RATE);
 
-    /* ── Pre-render sidebar button bitmaps ── */
-    snes_init_sidebar_buttons();
+    /* Sidebar MENU/VOL button labels disabled (menu opens via START+SELECT).
+     * Clear the LCD so any residual labels from a previous firmware are wiped. */
+    (void)snes_init_sidebar_buttons;
+    st7701_lcd_fill_screen(0x0000);
 
     /* SNES has native X/Y face buttons — don't alias them to Menu/Volume */
     odroid_input_xy_menu_disable = true;
@@ -953,15 +928,19 @@ void snes_run(const char *rom_path)
         odroid_gamepad_state gp;
         odroid_input_gamepad_read(&gp);
 
+        bool open_menu = false;
+        int menu_sel = 0;
         if (gp.values[ODROID_INPUT_VOLUME] && !gp_prev.values[ODROID_INPUT_VOLUME]) {
-            snes_show_volume();
-            fps_timer = esp_timer_get_time();
-            frame_timer = esp_timer_get_time();
-            framedrop_balance = 0;
+            open_menu = true;
+            menu_sel = SNES_MENU_VOLUME;
+        }
+        if (gp.values[ODROID_INPUT_MENU] && !gp_prev.values[ODROID_INPUT_MENU]) {
+            open_menu = true;
+            menu_sel = SNES_MENU_RESUME;
         }
 
-        if (gp.values[ODROID_INPUT_MENU] && !gp_prev.values[ODROID_INPUT_MENU]) {
-            if (snes_show_menu()) {
+        if (open_menu) {
+            if (snes_show_menu(menu_sel)) {
                 snes_quit_flag = true;
                 break;
             }

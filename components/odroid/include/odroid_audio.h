@@ -11,18 +11,11 @@
 extern "C" {
 #endif
 
-#define ODROID_VOLUME_LEVEL_COUNT (5)
+/* 21 levels, 5% step: 0%, 5%, 10%, ..., 100% */
+#define ODROID_VOLUME_LEVEL_COUNT   (21)
+#define ODROID_VOLUME_LEVEL_DEFAULT (15)   /* 75% */
 
-typedef enum
-{
-    ODROID_VOLUME_LEVEL0 = 0,
-    ODROID_VOLUME_LEVEL1 = 1,
-    ODROID_VOLUME_LEVEL2 = 2,
-    ODROID_VOLUME_LEVEL3 = 3,
-    ODROID_VOLUME_LEVEL4 = 4,
-
-    _ODROID_VOLUME_FILLER = 0x7fffffff
-} odroid_volume_level;
+typedef int odroid_volume_level;
 
 /**
  * @brief Initialize the audio subsystem.

@@ -304,6 +304,7 @@ static void st_fill_rect(uint16_t *fb, int x, int y, int w, int h, uint16_t colo
 /* ===================================================================
  * Volume Overlay (NES-style interactive)
  * =================================================================== */
+#if 0  /* Replaced by VOLUME row in in-game menu */
 static void show_stella_volume_overlay(void)
 {
     static const char *level_names[] = { "MUTE", "25%", "50%", "75%", "100%" };
@@ -408,46 +409,68 @@ static void show_stella_volume_overlay(void)
         timeout--;
     }
 }
+#endif
 
 /* ===================================================================
  * In-game menu
  * =================================================================== */
-enum MenuChoice { MENU_RESUME = 0, MENU_SAVE, MENU_LOAD, MENU_EXIT };
+enum MenuChoice {
+    MENU_RESUME = 0,
+    MENU_SAVE,
+    MENU_LOAD,
+    MENU_VOLUME,
+    MENU_BRIGHT,
+    MENU_EXIT,
+    MENU_COUNT
+};
 
-static int show_stella_menu(void)
+static void st_draw_bar(uint16_t *fb, int x, int y, int w, int h,
+                        int level, int max_level, uint16_t fill_col)
+{
+    st_fill_rect(fb, x, y, w, h, 0x2108);
+    if (max_level > 0 && level > 0) {
+        int fill_w = (w * level) / max_level;
+        st_fill_rect(fb, x, y, fill_w, h, fill_col);
+    }
+}
+
+static int show_stella_menu(int initial_choice)
 {
     uint16_t *menu_fb = (uint16_t *)heap_caps_malloc(
         DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     if (!menu_fb) return MENU_RESUME;
 
-    const char *options[] = {"Resume Game", "Save State", "Load State", "Exit Game"};
-    const int count = 4;
-    int selected = 0;
+    const char *options[] = {
+        "Resume Game", "Save State", "Load State",
+        "Volume", "Brightness", "Exit Game"
+    };
+    const int count = MENU_COUNT;
+    int selected = (initial_choice >= 0 && initial_choice < count) ? initial_choice : 0;
+
+    int bright = odroid_settings_Backlight_get();
+    if (bright < 0) bright = 0;
+    if (bright > 9) bright = 9;
 
     odroid_gamepad_state prev;
     odroid_input_gamepad_read(&prev);
 
     while (true)
     {
-        /* Black background */
         st_fill_rect(menu_fb, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, 0x0000);
 
-        int box_w = 160;
+        int box_w = 180;
         int box_h = 20 + count * 14 + 10;
         int box_x = (DISPLAY_WIDTH - box_w) / 2;
         int box_y = (DISPLAY_HEIGHT - box_h) / 2;
 
-        /* Box with white border */
         st_fill_rect(menu_fb, box_x, box_y, box_w, box_h, 0x0000);
         st_fill_rect(menu_fb, box_x, box_y, box_w, 1, 0xFFFF);
         st_fill_rect(menu_fb, box_x, box_y + box_h - 1, box_w, 1, 0xFFFF);
         st_fill_rect(menu_fb, box_x, box_y, 1, box_h, 0xFFFF);
         st_fill_rect(menu_fb, box_x + box_w - 1, box_y, 1, box_h, 0xFFFF);
 
-        /* Title */
         st_draw_string(menu_fb, box_x + (box_w - 9*6)/2, box_y + 5, "GAME MENU", 0xFFE0);
 
-        /* Options */
         for (int i = 0; i < count; i++) {
             int oy = box_y + 18 + i * 14;
             int ox = box_x + 16;
@@ -456,6 +479,15 @@ static int show_stella_menu(void)
             if (i == selected)
                 st_draw_char(menu_fb, box_x + 6, oy, '>', 0xFFE0);
             st_draw_string(menu_fb, ox, oy, options[i], color);
+
+            if (i == MENU_VOLUME || i == MENU_BRIGHT) {
+                int bar_w = 70, bar_h = 6;
+                int bar_x = box_x + box_w - bar_w - 8;
+                int bar_y = oy + 1;
+                int lvl  = (i == MENU_VOLUME) ? volume_level : bright;
+                int maxl = (i == MENU_VOLUME) ? 4 : 9;
+                st_draw_bar(menu_fb, bar_x, bar_y, bar_w, bar_h, lvl, maxl, 0xFFE0);
+            }
         }
 
         ili9341_write_frame_rgb565(menu_fb);
@@ -467,8 +499,43 @@ static int show_stella_menu(void)
             selected = (selected + 1) % count;
         if (!prev.values[ODROID_INPUT_UP] && state.values[ODROID_INPUT_UP])
             selected = (selected - 1 + count) % count;
-        if (!prev.values[ODROID_INPUT_A] && state.values[ODROID_INPUT_A])
-            break;
+
+        if (!prev.values[ODROID_INPUT_LEFT] && state.values[ODROID_INPUT_LEFT]) {
+            if (selected == MENU_VOLUME && volume_level > 0) {
+                volume_level--;
+                odroid_audio_volume_set(volume_level);
+                odroid_settings_Volume_set(volume_level);
+            } else if (selected == MENU_BRIGHT && bright > 0) {
+                bright--;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
+        if (!prev.values[ODROID_INPUT_RIGHT] && state.values[ODROID_INPUT_RIGHT]) {
+            if (selected == MENU_VOLUME && volume_level < 4) {
+                volume_level++;
+                odroid_audio_volume_set(volume_level);
+                odroid_settings_Volume_set(volume_level);
+            } else if (selected == MENU_BRIGHT && bright < 9) {
+                bright++;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
+
+        if (!prev.values[ODROID_INPUT_A] && state.values[ODROID_INPUT_A]) {
+            if (selected == MENU_VOLUME) {
+                volume_level = (volume_level + 1) % 5;
+                odroid_audio_volume_set(volume_level);
+                odroid_settings_Volume_set(volume_level);
+            } else if (selected == MENU_BRIGHT) {
+                bright = (bright + 1) % 10;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            } else {
+                break;
+            }
+        }
         if (!prev.values[ODROID_INPUT_B] && state.values[ODROID_INPUT_B]) {
             selected = MENU_RESUME;
             break;
@@ -478,7 +545,6 @@ static int show_stella_menu(void)
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    /* Wait for key release */
     odroid_gamepad_state rel;
     int timeout = 50;
     do {
@@ -863,16 +929,20 @@ extern "C" void stella_run(const char *rom_path)
         odroid_gamepad_state gamepad;
         odroid_input_gamepad_read(&gamepad);
 
-        /* Menu button (X on USB gamepad) */
-        if (last_gamepad.values[ODROID_INPUT_MENU] &&
-            !gamepad.values[ODROID_INPUT_MENU])
+        /* Menu button or VOLUME press → open in-game menu */
+        bool menu_released = last_gamepad.values[ODROID_INPUT_MENU] &&
+                             !gamepad.values[ODROID_INPUT_MENU];
+        bool vol_pressed   = !last_gamepad.values[ODROID_INPUT_VOLUME] &&
+                              gamepad.values[ODROID_INPUT_VOLUME];
+        if (menu_released || vol_pressed)
         {
             /* Drain video queue */
             uint8_t *dummy;
             while (xQueueReceive(st_vidQueue, &dummy, 0) == pdTRUE) {}
             vTaskDelay(pdMS_TO_TICKS(50));
 
-            int choice = show_stella_menu();
+            int initial = vol_pressed ? MENU_VOLUME : MENU_RESUME;
+            int choice = show_stella_menu(initial);
             switch (choice) {
             case MENU_SAVE:
                 stella_save_state();
@@ -883,22 +953,13 @@ extern "C" void stella_run(const char *rom_path)
             case MENU_EXIT:
                 st_exitRequested = true;
                 break;
-            default: /* RESUME */
+            default: /* RESUME / VOLUME / BRIGHT */
                 break;
             }
 
             odroid_input_gamepad_read(&last_gamepad);
             if (st_exitRequested) break;
             continue;
-        }
-
-        /* Volume button (Y on USB gamepad) */
-        if (!last_gamepad.values[ODROID_INPUT_VOLUME] &&
-            gamepad.values[ODROID_INPUT_VOLUME])
-        {
-            show_stella_volume_overlay();
-            volume_level = odroid_audio_volume_get();
-            printf("stella_run: Volume=%d\n", volume_level);
         }
 
         stella_step(&gamepad);

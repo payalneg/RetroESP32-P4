@@ -170,6 +170,7 @@ static void gb_fill_rect(uint16_t *fb, int x, int y, int w, int h, uint16_t colo
 }
 
 /* ─── Volume Overlay for GB/GBC ────────────────────────────────── */
+#if 0  /* Replaced by VOLUME row in the in-game menu */
 static void gb_show_volume_overlay(void)
 {
     uint16_t *fb = display_get_emu_buffer();
@@ -261,6 +262,7 @@ static void gb_show_volume_overlay(void)
         timeout--;
     }
 }
+#endif
 
 /* ─── Check / Delete save file for GB/GBC ──────────────────────── */
 extern const char* SD_BASE_PATH;
@@ -332,31 +334,57 @@ static bool gb_delete_save(void)
 #define GB_MENU_RELOAD     3
 #define GB_MENU_OVERWRITE  4
 #define GB_MENU_DELETE     5
-#define GB_MENU_EXIT       6
+#define GB_MENU_VOLUME     6
+#define GB_MENU_BRIGHT     7
+#define GB_MENU_EXIT       8
+
+static void gb_menu_draw_bar(uint16_t *fb, int x, int y, int w, int h,
+                             int level, int max_level, uint16_t fill_col)
+{
+    gb_fill_rect(fb, x, y, w, h, GB_COLOR_DKGRAY);
+    if (max_level > 0 && level > 0) {
+        int fill_w = (w * level) / max_level;
+        gb_fill_rect(fb, x, y, fill_w, h, fill_col);
+    }
+}
+
+static void gb_build_menu(const char *labels[], int ids[], int *count, bool has_save)
+{
+    int c = 0;
+    labels[c] = "Resume Game";       ids[c] = GB_MENU_RESUME;    c++;
+    labels[c] = "Restart Game";      ids[c] = GB_MENU_RESTART;   c++;
+    labels[c] = "Save Game";         ids[c] = GB_MENU_SAVE;      c++;
+    if (has_save) {
+        labels[c] = "Reload Game";   ids[c] = GB_MENU_RELOAD;    c++;
+        labels[c] = "Overwrite Save";ids[c] = GB_MENU_OVERWRITE; c++;
+        labels[c] = "Delete Save";   ids[c] = GB_MENU_DELETE;    c++;
+    }
+    labels[c] = "Volume";            ids[c] = GB_MENU_VOLUME;    c++;
+    labels[c] = "Brightness";        ids[c] = GB_MENU_BRIGHT;    c++;
+    labels[c] = "Exit Game";         ids[c] = GB_MENU_EXIT;      c++;
+    *count = c;
+}
 
 /* Returns: true = keep running, false = exit game */
-static bool gb_show_ingame_menu(void)
+static bool gb_show_ingame_menu(int initial_id)
 {
     uint16_t *fb = display_get_emu_buffer();
     if (!fb) return true;
 
     bool has_save = gb_check_save_exists();
 
-    const char *labels[8];
-    int ids[8];
+    const char *labels[12];
+    int ids[12];
     int count = 0;
-
-    labels[count] = "Resume Game";      ids[count] = GB_MENU_RESUME;    count++;
-    labels[count] = "Restart Game";     ids[count] = GB_MENU_RESTART;   count++;
-    labels[count] = "Save Game";        ids[count] = GB_MENU_SAVE;      count++;
-    if (has_save) {
-        labels[count] = "Reload Game";  ids[count] = GB_MENU_RELOAD;    count++;
-        labels[count] = "Overwrite Save"; ids[count] = GB_MENU_OVERWRITE; count++;
-        labels[count] = "Delete Save";  ids[count] = GB_MENU_DELETE;    count++;
-    }
-    labels[count] = "Exit Game";        ids[count] = GB_MENU_EXIT;      count++;
+    gb_build_menu(labels, ids, &count, has_save);
 
     int selected = 0;
+    for (int i = 0; i < count; i++) if (ids[i] == initial_id) { selected = i; break; }
+
+    int volume = (int)odroid_audio_volume_get();
+    int bright = odroid_settings_Backlight_get();
+    if (bright < 0) bright = 0;
+    if (bright > 9) bright = 9;
     odroid_gamepad_state prev;
     odroid_input_gamepad_read(&prev);
 
@@ -399,6 +427,16 @@ static bool gb_show_ingame_menu(void)
                 gb_draw_char(fb, box_x + 6, oy, '>', GB_COLOR_YELLOW);
             }
             gb_draw_string(fb, ox, oy, labels[i], color);
+
+            if (ids[i] == GB_MENU_VOLUME || ids[i] == GB_MENU_BRIGHT) {
+                int bar_w = 70, bar_h = 6;
+                int bar_x = box_x + box_w - bar_w - 8;
+                int bar_y = oy + 1;
+                int lvl  = (ids[i] == GB_MENU_VOLUME) ? volume : bright;
+                int maxl = (ids[i] == GB_MENU_VOLUME)
+                             ? (ODROID_VOLUME_LEVEL_COUNT - 1) : 9;
+                gb_menu_draw_bar(fb, bar_x, bar_y, bar_w, bar_h, lvl, maxl, GB_COLOR_YELLOW);
+            }
         }
 
         if (flash_msg && flash_timer > 0) {
@@ -422,6 +460,30 @@ static bool gb_show_ingame_menu(void)
             selected = (selected - 1 + count) % count;
         if (state.values[ODROID_INPUT_DOWN] && !prev.values[ODROID_INPUT_DOWN])
             selected = (selected + 1) % count;
+
+        /* LEFT / RIGHT: adjust VOLUME / BRIGHTNESS rows */
+        if (state.values[ODROID_INPUT_LEFT] && !prev.values[ODROID_INPUT_LEFT]) {
+            if (ids[selected] == GB_MENU_VOLUME && volume > 0) {
+                volume--;
+                odroid_audio_volume_set(volume);
+                odroid_settings_Volume_set(volume);
+            } else if (ids[selected] == GB_MENU_BRIGHT && bright > 0) {
+                bright--;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
+        if (state.values[ODROID_INPUT_RIGHT] && !prev.values[ODROID_INPUT_RIGHT]) {
+            if (ids[selected] == GB_MENU_VOLUME && volume < ODROID_VOLUME_LEVEL_COUNT - 1) {
+                volume++;
+                odroid_audio_volume_set(volume);
+                odroid_settings_Volume_set(volume);
+            } else if (ids[selected] == GB_MENU_BRIGHT && bright < 9) {
+                bright++;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
 
         /* B or MENU = resume */
         if ((state.values[ODROID_INPUT_B] && !prev.values[ODROID_INPUT_B]) ||
@@ -477,14 +539,7 @@ static bool gb_show_ingame_menu(void)
                     }
                     if (!has_save) {
                         has_save = true;
-                        count = 0;
-                        labels[count] = "Resume Game";      ids[count] = GB_MENU_RESUME;    count++;
-                        labels[count] = "Restart Game";     ids[count] = GB_MENU_RESTART;   count++;
-                        labels[count] = "Save Game";        ids[count] = GB_MENU_SAVE;      count++;
-                        labels[count] = "Reload Game";      ids[count] = GB_MENU_RELOAD;    count++;
-                        labels[count] = "Overwrite Save";   ids[count] = GB_MENU_OVERWRITE; count++;
-                        labels[count] = "Delete Save";      ids[count] = GB_MENU_DELETE;    count++;
-                        labels[count] = "Exit Game";        ids[count] = GB_MENU_EXIT;      count++;
+                        gb_build_menu(labels, ids, &count, has_save);
                     }
                     flash_msg = "Saved!";
                     flash_timer = 15;
@@ -509,16 +564,24 @@ static bool gb_show_ingame_menu(void)
                         has_save = false;
                         flash_msg = "Deleted!";
                         flash_timer = 15;
-                        count = 0;
-                        labels[count] = "Resume Game";      ids[count] = GB_MENU_RESUME;    count++;
-                        labels[count] = "Restart Game";     ids[count] = GB_MENU_RESTART;   count++;
-                        labels[count] = "Save Game";        ids[count] = GB_MENU_SAVE;      count++;
-                        labels[count] = "Exit Game";        ids[count] = GB_MENU_EXIT;      count++;
+                        gb_build_menu(labels, ids, &count, has_save);
                         if (selected >= count) selected = count - 1;
                     } else {
                         flash_msg = "Error!";
                         flash_timer = 15;
                     }
+                    break;
+
+                case GB_MENU_VOLUME:
+                    volume = (volume + 1) % ODROID_VOLUME_LEVEL_COUNT;
+                    odroid_audio_volume_set(volume);
+                    odroid_settings_Volume_set(volume);
+                    break;
+
+                case GB_MENU_BRIGHT:
+                    bright = (bright + 1) % 10;
+                    odroid_settings_Backlight_set(bright);
+                    odroid_display_set_backlight(bright);
                     break;
 
                 case GB_MENU_EXIT:
@@ -802,7 +865,7 @@ void gnuboy_run(const char *rom_path)
         if (!ignoreMenuButton && lastJoystickState.values[ODROID_INPUT_MENU] && !joystick.values[ODROID_INPUT_MENU])
         {
             ESP_LOGI(TAG, "MENU pressed — opening in-game menu");
-            if (!gb_show_ingame_menu()) {
+            if (!gb_show_ingame_menu(GB_MENU_RESUME)) {
                 ESP_LOGI(TAG, "User chose Exit — returning to launcher");
                 quit_flag = true;
                 break;
@@ -811,12 +874,13 @@ void gnuboy_run(const char *rom_path)
             odroid_input_gamepad_read(&joystick);
         }
 
-        /* Volume button: show volume overlay */
+        /* Volume button: open menu on the VOLUME row */
         if (!lastJoystickState.values[ODROID_INPUT_VOLUME] && joystick.values[ODROID_INPUT_VOLUME])
         {
-            gb_show_volume_overlay();
-            ESP_LOGI(TAG, "Volume: %d", odroid_audio_volume_get());
-            /* Re-read gamepad state after overlay closes */
+            if (!gb_show_ingame_menu(GB_MENU_VOLUME)) {
+                quit_flag = true;
+                break;
+            }
             odroid_input_gamepad_read(&joystick);
         }
 

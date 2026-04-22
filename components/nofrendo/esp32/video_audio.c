@@ -491,7 +491,9 @@ static bool menu_delete_save(void)
 #define MENU_RELOAD     3
 #define MENU_OVERWRITE  4
 #define MENU_DELETE     5
-#define MENU_EXIT       6
+#define MENU_VOLUME     6
+#define MENU_BRIGHT     7
+#define MENU_EXIT       8
 
 /* RGB565 byte-swapped colors (little-endian for our framebuffer) */
 #define COLOR_BLACK     0x0000
@@ -502,11 +504,19 @@ static bool menu_delete_save(void)
 #define COLOR_RED       0x00F8  /* 0xF800 byte-swapped */
 #define COLOR_CYAN      0xFF07  /* 0x07FF byte-swapped */
 
-/* ─── Volume Overlay ───────────────────────────────────────────── */
-/* Shows a small volume bar overlay. User can press LEFT/RIGHT to
-   adjust, Y to cycle, or A/B to dismiss. Auto-dismisses after
-   ~2 seconds of no input. */
-static void show_volume_overlay(void)
+/* Draw a horizontal level bar (used by VOLUME/BRIGHTNESS menu rows). */
+static void menu_draw_bar(uint16_t *fb, int x, int y, int w, int h,
+                          int level, int max_level, uint16_t fill_col)
+{
+    menu_fill_rect(fb, x, y, w, h, COLOR_DKGRAY);
+    if (max_level > 0 && level > 0) {
+        int fill_w = (w * level) / max_level;
+        menu_fill_rect(fb, x, y, fill_w, h, fill_col);
+    }
+}
+
+#if 0  /* Legacy volume overlay — replaced by VOLUME row inside the menu */
+static void show_volume_overlay_unused(void)
 {
     uint16_t *fb = display_get_emu_buffer();
     if (!fb) return;
@@ -620,32 +630,48 @@ static void show_volume_overlay(void)
         timeout--;
     }
 }
+#endif
 
-/* Show the in-game menu. Returns true if emulation should continue,
+/* Helper: (re)build the menu item list based on whether a save file exists. */
+static void nes_build_menu(const char *labels[], int ids[], int *count, bool has_save)
+{
+    int c = 0;
+    labels[c] = "Resume Game";       ids[c] = MENU_RESUME;    c++;
+    labels[c] = "Restart Game";      ids[c] = MENU_RESTART;   c++;
+    labels[c] = "Save Game";         ids[c] = MENU_SAVE;      c++;
+    if (has_save) {
+        labels[c] = "Reload Game";   ids[c] = MENU_RELOAD;    c++;
+        labels[c] = "Overwrite Save";ids[c] = MENU_OVERWRITE; c++;
+        labels[c] = "Delete Save";   ids[c] = MENU_DELETE;    c++;
+    }
+    labels[c] = "Volume";            ids[c] = MENU_VOLUME;    c++;
+    labels[c] = "Brightness";        ids[c] = MENU_BRIGHT;    c++;
+    labels[c] = "Exit Game";         ids[c] = MENU_EXIT;      c++;
+    *count = c;
+}
+
+/* Show the in-game menu. initial_id selects a row on open (e.g. MENU_VOLUME
+   for VOLUME-button entry). Returns true if emulation should continue,
    false if DoQuit was called and we should exit. */
-static bool show_ingame_menu(void)
+static bool show_ingame_menu(int initial_id)
 {
     uint16_t *fb = display_get_emu_buffer();
     if (!fb) return true;
 
     bool has_save = menu_check_save_exists();
 
-    /* Build option list dynamically */
-    const char *labels[8];
-    int ids[8];
+    const char *labels[12];
+    int ids[12];
     int count = 0;
-
-    labels[count] = "Resume Game";      ids[count] = MENU_RESUME;    count++;
-    labels[count] = "Restart Game";     ids[count] = MENU_RESTART;   count++;
-    labels[count] = "Save Game";        ids[count] = MENU_SAVE;      count++;
-    if (has_save) {
-        labels[count] = "Reload Game";  ids[count] = MENU_RELOAD;    count++;
-        labels[count] = "Overwrite Save"; ids[count] = MENU_OVERWRITE; count++;
-        labels[count] = "Delete Save";  ids[count] = MENU_DELETE;    count++;
-    }
-    labels[count] = "Exit Game";        ids[count] = MENU_EXIT;      count++;
+    nes_build_menu(labels, ids, &count, has_save);
 
     int selected = 0;
+    for (int i = 0; i < count; i++) if (ids[i] == initial_id) { selected = i; break; }
+
+    int volume = (int)odroid_audio_volume_get();
+    int bright = odroid_settings_Backlight_get();
+    if (bright < 0) bright = 0;
+    if (bright > 9) bright = 9;
     odroid_gamepad_state prev;
     odroid_input_gamepad_read(&prev);
 
@@ -697,6 +723,17 @@ static bool show_ingame_menu(void)
                 menu_draw_char(fb, box_x + 6, oy, '>', COLOR_YELLOW);
             }
             menu_draw_string(fb, ox, oy, labels[i], color);
+
+            /* Level bar for VOLUME / BRIGHTNESS rows */
+            if (ids[i] == MENU_VOLUME || ids[i] == MENU_BRIGHT) {
+                int bar_w = 70, bar_h = 6;
+                int bar_x = box_x + box_w - bar_w - 8;
+                int bar_y = oy + 1;
+                int lvl  = (ids[i] == MENU_VOLUME) ? volume : bright;
+                int maxl = (ids[i] == MENU_VOLUME)
+                             ? (ODROID_VOLUME_LEVEL_COUNT - 1) : 9;
+                menu_draw_bar(fb, bar_x, bar_y, bar_w, bar_h, lvl, maxl, COLOR_YELLOW);
+            }
         }
 
         /* Flash message (e.g. "Saved!" / "Deleted!") */
@@ -725,6 +762,29 @@ static bool show_ingame_menu(void)
         /* Navigate down */
         if (state.values[ODROID_INPUT_DOWN] && !prev.values[ODROID_INPUT_DOWN]) {
             selected = (selected + 1) % count;
+        }
+        /* LEFT / RIGHT adjust the selected row's value (VOLUME or BRIGHTNESS) */
+        if (state.values[ODROID_INPUT_LEFT] && !prev.values[ODROID_INPUT_LEFT]) {
+            if (ids[selected] == MENU_VOLUME && volume > 0) {
+                volume--;
+                odroid_audio_volume_set(volume);
+                odroid_settings_Volume_set(volume);
+            } else if (ids[selected] == MENU_BRIGHT && bright > 0) {
+                bright--;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
+        }
+        if (state.values[ODROID_INPUT_RIGHT] && !prev.values[ODROID_INPUT_RIGHT]) {
+            if (ids[selected] == MENU_VOLUME && volume < ODROID_VOLUME_LEVEL_COUNT - 1) {
+                volume++;
+                odroid_audio_volume_set(volume);
+                odroid_settings_Volume_set(volume);
+            } else if (ids[selected] == MENU_BRIGHT && bright < 9) {
+                bright++;
+                odroid_settings_Backlight_set(bright);
+                odroid_display_set_backlight(bright);
+            }
         }
 
         /* B or MENU = resume */
@@ -763,15 +823,7 @@ static bool show_ingame_menu(void)
                     save_sram();
                     if (!has_save) {
                         has_save = true;
-                        /* Rebuild menu with save-dependent options */
-                        count = 0;
-                        labels[count] = "Resume Game";      ids[count] = MENU_RESUME;    count++;
-                        labels[count] = "Restart Game";     ids[count] = MENU_RESTART;   count++;
-                        labels[count] = "Save Game";        ids[count] = MENU_SAVE;      count++;
-                        labels[count] = "Reload Game";      ids[count] = MENU_RELOAD;    count++;
-                        labels[count] = "Overwrite Save";   ids[count] = MENU_OVERWRITE; count++;
-                        labels[count] = "Delete Save";      ids[count] = MENU_DELETE;    count++;
-                        labels[count] = "Exit Game";        ids[count] = MENU_EXIT;      count++;
+                        nes_build_menu(labels, ids, &count, has_save);
                     }
                     flash_msg = "Saved!";
                     flash_timer = 15;
@@ -792,17 +844,24 @@ static bool show_ingame_menu(void)
                         has_save = false;
                         flash_msg = "Deleted!";
                         flash_timer = 15;
-                        /* Rebuild menu without save-dependent options */
-                        count = 0;
-                        labels[count] = "Resume Game";      ids[count] = MENU_RESUME;    count++;
-                        labels[count] = "Restart Game";     ids[count] = MENU_RESTART;   count++;
-                        labels[count] = "Save Game";        ids[count] = MENU_SAVE;      count++;
-                        labels[count] = "Exit Game";        ids[count] = MENU_EXIT;      count++;
+                        nes_build_menu(labels, ids, &count, has_save);
                         if (selected >= count) selected = count - 1;
                     } else {
                         flash_msg = "Error!";
                         flash_timer = 15;
                     }
+                    break;
+
+                case MENU_VOLUME:
+                    volume = (volume + 1) % ODROID_VOLUME_LEVEL_COUNT;
+                    odroid_audio_volume_set(volume);
+                    odroid_settings_Volume_set(volume);
+                    break;
+
+                case MENU_BRIGHT:
+                    bright = (bright + 1) % 10;
+                    odroid_settings_Backlight_set(bright);
+                    odroid_display_set_backlight(bright);
                     break;
 
                 case MENU_EXIT:
@@ -920,7 +979,7 @@ static int ConvertJoystickInput()
 
     if (!previousJoystickState.values[ODROID_INPUT_VOLUME] && state.values[ODROID_INPUT_VOLUME])
     {
-        show_volume_overlay();
+        if (!show_ingame_menu(MENU_VOLUME)) DoQuit();
     }
 
     if (!ignoreMenuButton && previousJoystickState.values[ODROID_INPUT_MENU] && state.values[ODROID_INPUT_MENU])
@@ -936,13 +995,13 @@ static int ConvertJoystickInput()
     if (powerFrameCount > 30 * 2)
     {
         powerFrameCount = 0;
-        if (!show_ingame_menu()) DoQuit();
+        if (!show_ingame_menu(MENU_RESUME)) DoQuit();
     }
 
     // Short-press menu = show in-game menu
     if (!ignoreMenuButton && previousJoystickState.values[ODROID_INPUT_MENU] && !state.values[ODROID_INPUT_MENU])
     {
-        if (!show_ingame_menu()) DoQuit();
+        if (!show_ingame_menu(MENU_RESUME)) DoQuit();
     }
 
 

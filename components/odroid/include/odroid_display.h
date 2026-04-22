@@ -71,6 +71,13 @@ void display_set_scale(float sx, float sy);
 bool is_backlight_initialized(void);
 
 /**
+ * @brief Set the LCD backlight level (0..9, 10%..100%).
+ * Board-aware: handles both Waveshare P4 43" (inverted 10-bit) and
+ * Guiton (direct 13-bit) boards transparently.
+ */
+void odroid_display_set_backlight(int level);
+
+/**
  * @brief Get a direct pointer to the 320×240 framebuffer (for advanced use).
  * @return Pointer to the RGB565 framebuffer (320*240 = 76,800 elements)
  */
