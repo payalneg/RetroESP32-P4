@@ -49,6 +49,16 @@ static const char *TAG = "GENESIS_RUN";
 #define AUDIO_SAMPLE_RATE 53267    /* GWENESIS_AUDIO_FREQ_NTSC — full native rate */
 #define AUDIO_FRAG_SIZE   512
 
+/* I2S/codec output rate. Real YM2612 generates at ~53267 Hz; we resample
+ * inside the audio task so the codec can sit on a clean 48 kHz PLL. */
+#define OUTPUT_AUDIO_RATE 48000
+
+/* 1-pole IIR low-pass coefficient (Q16). cutoff ≈ 12 kHz at fs=53267:
+ *   alpha = 1 - exp(-2*pi*fc/fs) ≈ 0.757
+ *   alpha_q16 = round(0.757 * 65536) = 49612
+ * Tames high-frequency hiss & aliasing without dulling the FM. */
+#define LP_ALPHA_Q16      49612
+
 #ifndef GWENESIS_AUDIO_ACCURATE
 #define GWENESIS_AUDIO_ACCURATE 0
 #endif
@@ -58,8 +68,9 @@ static void genesis_update_fps_overlay(int fps);
 static void genesis_update_bat_overlay(int percent);
 #define TARGET_FPS        60
 
-/* Audio buffer length — max of NTSC/PAL */
-#define AUDIO_BUF_LEN     1056     /* GWENESIS_AUDIO_BUFFER_LENGTH_PAL */
+/* Audio buffer length — max of NTSC/PAL with headroom for jitter.
+ * NTSC: 53267/60≈888 samples/frame; PAL: 53203/50≈1064. Round up to 1280. */
+#define AUDIO_BUF_LEN     1280
 
 /* ─── Module state ─────────────────────────────────────────────── */
 static volatile bool genesis_quit_flag = false;
@@ -80,13 +91,36 @@ extern unsigned char *ROM_DATA;
 /* M68K RAM — declared extern in m68k.h, we provide the definition */
 unsigned char *M68K_RAM = NULL;
 
-/* Audio buffers — gwenesis externs */
+/* Audio buffers — gwenesis externs.
+ * Ping-pong pool: gwenesis_*_buffer points at the page main loop writes into;
+ * the other page is owned by the audio task while it mixes. */
 int16_t *gwenesis_sn76489_buffer = NULL;
 int sn76489_index;
 int sn76489_clock;
 int16_t *gwenesis_ym2612_buffer = NULL;
 int ym2612_index;
 int ym2612_clock;
+
+static int16_t *sn_pool[2] = { NULL, NULL };
+static int16_t *ym_pool[2] = { NULL, NULL };
+static int audio_front = 0;
+
+typedef struct {
+    int16_t *sn;
+    int16_t *ym;
+    int      sn_len;
+    int      ym_len;
+} audio_frame_t;
+
+static QueueHandle_t audio_queue = NULL;
+
+/* Resampler state (from native gwenesis rate to OUTPUT_AUDIO_RATE).
+ * phase_q16 is the fractional read position within the current input
+ * frame. Carry across frames is intentionally not preserved — each
+ * audio frame is independent, and resetting at the boundary causes a
+ * sub-sample misalignment too small to hear. */
+static int32_t resample_ratio_q16 = 0;
+static int32_t resample_lp_state  = 0;
 
 /* LFO PM table — declared extern in ym2612.h, we provide the definition */
 int32_t *lfo_pm_table = NULL;
@@ -362,42 +396,75 @@ static void genesis_video_task(void *arg)
     vTaskDelete(NULL);
 }
 
-/* ─── Audio Task (Core 1) ──────────────────────────────────────── */
+/* ─── Audio Task (Core 1) ──────────────────────────────────────────
+ *
+ * Pipeline per audio frame:
+ *   1. (sn[i] + ym[i]) >> 1            — mix with 6 dB headroom
+ *   2. 1-pole IIR low-pass             — taming aliasing & hiss
+ *   3. Linear interpolating resample   — native rate → OUTPUT_AUDIO_RATE
+ *   4. Hand to I2S via odroid_audio_submit
+ *
+ * The frame descriptor (sn/ym pool pointers) is owned by us until the
+ * next frame, so there is no shared-buffer race with main loop.
+ */
 static void genesis_audio_task(void *arg)
 {
     audioTaskRunning = true;
     int dma_idx = 0;
+    audio_frame_t frame;
 
     while (1) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (xQueueReceive(audio_queue, &frame, portMAX_DELAY) != pdTRUE) continue;
         if (genesis_quit_flag) break;
 
-        /* Mix SN76489 + YM2612 into a single stereo-interleaved buffer */
-        int audio_len = sn76489_index > ym2612_index ? sn76489_index : ym2612_index;
-        if (audio_len <= 0) continue;
+        int input_len = frame.sn_len > frame.ym_len ? frame.sn_len : frame.ym_len;
+        if (input_len <= 1) continue;
 
         int16_t *dest = audio_dma_buf[dma_idx];
-        int remaining = audio_len;
-        int src_off = 0;
+        const int dma_capacity = AUDIO_FRAG_SIZE; /* stereo frames per DMA buf */
 
-        while (remaining > 0) {
-            int n = (remaining < AUDIO_FRAG_SIZE) ? remaining : AUDIO_FRAG_SIZE;
+        /* Walk the input frame at native rate, emit output at OUTPUT_AUDIO_RATE.
+         * phase_q16 is in input-sample units, advanced by ratio_q16 per
+         * output sample. Pre-applies low-pass IIR to each input sample
+         * once, then linearly interpolates between filtered neighbours. */
+        int32_t phase_q16 = 0;
+        int last_filtered_idx = -1;
+        int32_t s0 = 0, s1 = 0;
+        int out_count = 0;
 
-            /* Mix mono into interleaved stereo with clamping */
-            for (int i = 0; i < n; i++) {
-                int32_t sn = (src_off + i < sn76489_index) ? gwenesis_sn76489_buffer[src_off + i] : 0;
-                int32_t ym = (src_off + i < ym2612_index)  ? gwenesis_ym2612_buffer[src_off + i]  : 0;
-                int32_t sum = sn + ym;
-                if (sum > 32767) sum = 32767;
-                if (sum < -32768) sum = -32768;
-                dest[i * 2 + 0] = (int16_t)sum;  /* L */
-                dest[i * 2 + 1] = (int16_t)sum;  /* R */
+        while ((phase_q16 >> 16) < input_len - 1) {
+            int idx = phase_q16 >> 16;
+            int frac = phase_q16 & 0xFFFF;
+
+            /* Advance LP filter up through idx+1 (lazy, only when needed). */
+            while (last_filtered_idx < idx + 1) {
+                int next = last_filtered_idx + 1;
+                int32_t sn = (next < frame.sn_len) ? frame.sn[next] : 0;
+                int32_t ym = (next < frame.ym_len) ? frame.ym[next] : 0;
+                int32_t mix = (sn + ym) >> 1;
+                resample_lp_state += ((mix - resample_lp_state) * LP_ALPHA_Q16) >> 16;
+                s0 = s1;
+                s1 = resample_lp_state;
+                last_filtered_idx = next;
             }
 
-            odroid_audio_submit(dest, n);
-            src_off += n;
-            remaining -= n;
+            int32_t interp = s0 + (((s1 - s0) * frac) >> 16);
+            if (interp > 32767) interp = 32767;
+            else if (interp < -32768) interp = -32768;
+
+            dest[out_count * 2 + 0] = (int16_t)interp;
+            dest[out_count * 2 + 1] = (int16_t)interp;
+            out_count++;
+
+            if (out_count == dma_capacity) {
+                odroid_audio_submit(dest, out_count);
+                out_count = 0;
+            }
+
+            phase_q16 += resample_ratio_q16;
         }
+
+        if (out_count > 0) odroid_audio_submit(dest, out_count);
 
         dma_idx = (dma_idx + 1) % AUD_QUEUE_DEPTH;
     }
@@ -923,11 +990,17 @@ static void genesis_alloc_core(void)
     lfo_pm_table = (int32_t *)heap_caps_calloc(1, 128 * 8 * 32 * sizeof(int32_t),
                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
-    /* Audio buffers — internal RAM to avoid PSRAM jitter during mixing */
-    gwenesis_sn76489_buffer = (int16_t *)heap_caps_calloc(1, AUDIO_BUF_LEN * sizeof(int16_t),
-                                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    gwenesis_ym2612_buffer  = (int16_t *)heap_caps_calloc(1, AUDIO_BUF_LEN * sizeof(int16_t),
-                                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    /* Audio buffers — internal RAM, ping-pong pair per chip.
+     * Main loop writes one page while audio task drains the other. */
+    for (int i = 0; i < 2; i++) {
+        sn_pool[i] = (int16_t *)heap_caps_calloc(1, AUDIO_BUF_LEN * sizeof(int16_t),
+                                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        ym_pool[i] = (int16_t *)heap_caps_calloc(1, AUDIO_BUF_LEN * sizeof(int16_t),
+                                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    audio_front = 0;
+    gwenesis_sn76489_buffer = sn_pool[audio_front];
+    gwenesis_ym2612_buffer  = ym_pool[audio_front];
 
     ESP_LOGI(TAG, "Core memory allocated: m68k=%p M68K_RAM=%p ZRAM=%p VRAM=%p",
              m68k, M68K_RAM, ZRAM, VRAM);
@@ -956,8 +1029,12 @@ static void genesis_free_core(void)
     heap_caps_free(sin_tab);  sin_tab = NULL;
     heap_caps_free(tl_tab);   tl_tab = NULL;
     heap_caps_free(lfo_pm_table); lfo_pm_table = NULL;
-    heap_caps_free(gwenesis_sn76489_buffer); gwenesis_sn76489_buffer = NULL;
-    heap_caps_free(gwenesis_ym2612_buffer);  gwenesis_ym2612_buffer = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (sn_pool[i]) { heap_caps_free(sn_pool[i]); sn_pool[i] = NULL; }
+        if (ym_pool[i]) { heap_caps_free(ym_pool[i]); ym_pool[i] = NULL; }
+    }
+    gwenesis_sn76489_buffer = NULL;
+    gwenesis_ym2612_buffer  = NULL;
 }
 
 /* ─── Main entry point ──────────────────────────────────────────── */
@@ -1054,10 +1131,15 @@ void genesis_run(const char *rom_path)
     /* ── Set initial VDP framebuffer ── */
     gwenesis_vdp_set_buffer(gen_fb[0]);
 
-    /* ── Audio init ── */
-    int audio_rate = REG1_PAL ? GWENESIS_AUDIO_FREQ_PAL : GWENESIS_AUDIO_FREQ_NTSC;
-    odroid_audio_init(audio_rate);
-    ESP_LOGI(TAG, "Audio sample rate: %d Hz", audio_rate);
+    /* ── Audio init ──
+     * gwenesis synthesises at native rate (~53267/53203 Hz NTSC/PAL).
+     * The codec runs at a clean 48 kHz; audio task resamples between. */
+    int input_audio_rate = REG1_PAL ? GWENESIS_AUDIO_FREQ_PAL : GWENESIS_AUDIO_FREQ_NTSC;
+    resample_ratio_q16 = (int32_t)(((int64_t)input_audio_rate << 16) / OUTPUT_AUDIO_RATE);
+    resample_lp_state  = 0;
+    odroid_audio_init(OUTPUT_AUDIO_RATE);
+    ESP_LOGI(TAG, "Audio: input %d Hz → output %d Hz (ratio Q16=%d)",
+             input_audio_rate, OUTPUT_AUDIO_RATE, (int)resample_ratio_q16);
 
     /* Sidebar MENU/VOL button labels disabled (menu opens via START+SELECT).
      * Clear the LCD so any residual labels from a previous firmware are wiped. */
@@ -1084,7 +1166,12 @@ void genesis_run(const char *rom_path)
     xTaskCreatePinnedToCore(genesis_video_task, "gen_video", 4096,
                             NULL, 5, &videoTaskHandle, 1);
 
-    /* ── Create audio task ── */
+    /* ── Create audio queue + task ── */
+    audio_queue = xQueueCreate(AUD_QUEUE_DEPTH, sizeof(audio_frame_t));
+    if (!audio_queue) {
+        ESP_LOGE(TAG, "Failed to allocate audio queue");
+        goto cleanup;
+    }
     xTaskCreatePinnedToCore(genesis_audio_task, "gen_audio", 4096,
                             NULL, 6, &audioTaskHandle, 1);
 
@@ -1287,8 +1374,30 @@ void genesis_run(const char *rom_path)
         int64_t t2 = esp_timer_get_time();
         prof_present += (t2 - t1);
 
-        /* ── Signal audio task ── */
-        xTaskNotifyGive(audioTaskHandle);
+        /* ── Hand off audio frame & swap ping-pong page ──
+         * Build the descriptor pointing to the page we just wrote, then
+         * flip gwenesis_*_buffer to the back page so the next frame's
+         * synth writes land out of the audio task's way. If the queue
+         * is full (audio task fell behind two frames), drop the oldest
+         * frame to keep latency bounded — better a dropped frame than
+         * a torn one. */
+        {
+            audio_frame_t r = {
+                .sn = sn_pool[audio_front],
+                .ym = ym_pool[audio_front],
+                .sn_len = sn76489_index,
+                .ym_len = ym2612_index,
+            };
+            audio_front ^= 1;
+            gwenesis_sn76489_buffer = sn_pool[audio_front];
+            gwenesis_ym2612_buffer  = ym_pool[audio_front];
+
+            if (xQueueSend(audio_queue, &r, 0) != pdTRUE) {
+                audio_frame_t drop;
+                xQueueReceive(audio_queue, &drop, 0);
+                xQueueSend(audio_queue, &r, 0);
+            }
+        }
 
         int64_t t3 = esp_timer_get_time();
         prof_aud_notify += (t3 - t2);
@@ -1362,12 +1471,21 @@ void genesis_run(const char *rom_path)
             vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    /* Signal audio task to exit */
+    /* Signal audio task to exit — push a sentinel frame so the task
+     * unblocks from xQueueReceive, sees genesis_quit_flag, and exits. */
     {
         genesis_quit_flag = true;
-        xTaskNotifyGive(audioTaskHandle);
+        if (audio_queue) {
+            audio_frame_t sentinel = { 0 };
+            xQueueSend(audio_queue, &sentinel, 0);
+        }
         for (int i = 0; i < 50 && audioTaskRunning; i++)
             vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    if (audio_queue) {
+        vQueueDelete(audio_queue);
+        audio_queue = NULL;
     }
 
     vQueueDelete(vidQueue);
