@@ -1,3 +1,4 @@
+#ifndef GWENESIS_USE_NUKED_OPN2
 /*
 **
 ** software implementation of Yamaha FM sound generator (YM2612/YM3438)
@@ -1669,8 +1670,8 @@ INLINE void OPNWriteReg(int r, int v)
           CH->ams = lfo_ams_depth_shift[(v>>4) & 0x03];
 
           /* PAN :  b7 = L, b6 = R */
-        //  ym2612->OPN.pan[ c*2   ] = (v & 0x80) ? bitmask : 0;
-         // ym2612->OPN.pan[ c*2+1 ] = (v & 0x40) ? bitmask : 0;
+          ym2612->OPN.pan[ c*2   ] = (v & 0x80) ? bitmask : 0;
+          ym2612->OPN.pan[ c*2+1 ] = (v & 0x40) ? bitmask : 0;
           break;
       }
       break;
@@ -1862,6 +1863,12 @@ void YM2612ResetChip(void)
 
   reset_channels(&ym2612->CH[0] , 6 );
 
+  /* Default panning: both L+R enabled on every channel. Real chip
+   * powers up with both bits set; without this, audio is muted until
+   * the game writes register 0xb4-0xb6. `bitmask` was set by
+   * YM2612Config and also encodes DAC quantization. */
+  for (i = 0; i < 2*6; i++) ym2612->OPN.pan[i] = bitmask ? bitmask : 0xFFFFFFFFu;
+
   for(i = 0xb6 ; i >= 0xb4 ; i-- )
   {
     OPNWriteReg(i      ,0xc0);
@@ -1879,7 +1886,7 @@ void YM2612ResetChip(void)
 static inline void YM2612Update(int16_t *buffer, int length)
 {
   int i;
-  int lt;
+  int lt, rt;
 
   /* refresh PG increments and EG rates if required */
   refresh_fc_eg_chan(&ym2612->CH[0]);
@@ -1958,8 +1965,7 @@ static inline void YM2612Update(int16_t *buffer, int length)
     if (out_fm[5] > 8191) out_fm[5] = 8191;
     else if (out_fm[5] < -8192) out_fm[5] = -8192;
     
-    /* stereo DAC channels outputs mixing  */
-    #if 0
+    /* stereo DAC channels outputs mixing & panning */
     lt  = ((out_fm[0]) & ym2612->OPN.pan[0]);
     rt  = ((out_fm[0]) & ym2612->OPN.pan[1]);
     lt += ((out_fm[1]) & ym2612->OPN.pan[2]);
@@ -1972,21 +1978,35 @@ static inline void YM2612Update(int16_t *buffer, int length)
     rt += ((out_fm[4]) & ym2612->OPN.pan[9]);
     lt += ((out_fm[5]) & ym2612->OPN.pan[10]);
     rt += ((out_fm[5]) & ym2612->OPN.pan[11]);
-    #endif
-    lt  = out_fm[0];
-   // rt  = out_fm[0];
-    lt += out_fm[1];
-   // rt += out_fm[1];
-    lt += out_fm[2];
-   // rt += out_fm[2];
-    lt += out_fm[3];
-   // rt += out_fm[3];
-    lt += out_fm[4];
-    //rt += out_fm[4];
-    lt += out_fm[5];
-   // rt += out_fm[5];
 
-    *buffer++ = lt;
+    /* Discrete YM2612 DAC 'ladder effect' — crossover distortion
+     * that real silicon adds at the channel summing stage. Many games
+     * (Sonic, Streets of Rage 2, etc.) sound right only with this
+     * present. Offset is +/- 4 (in 9-bit DAC units, i.e. <<5 in 14-bit)
+     * per channel, sign-dependent, with a -1 adjustment on the
+     * negative side when the channel is panned (active). */
+    {
+      int ch;
+      for (ch = 0; ch < 6; ch++) {
+        int active_l = ym2612->OPN.pan[2*ch  ] ? 1 : 0;
+        int active_r = ym2612->OPN.pan[2*ch+1] ? 1 : 0;
+        if (out_fm[ch] < 0) {
+          lt -= ((4 - active_l) << 5);
+          rt -= ((4 - active_r) << 5);
+        } else {
+          lt += (4 << 5);
+          rt += (4 << 5);
+        }
+      }
+    }
+
+    /* Saturate each side to int16 range before mono down-mix.
+     * Bare cast int->int16 wraps around on overflow and emits a hard
+     * click — the dominant source of crackle in the previous build. */
+    if (lt > 32767) lt = 32767; else if (lt < -32768) lt = -32768;
+    if (rt > 32767) rt = 32767; else if (rt < -32768) rt = -32768;
+
+    *buffer++ = (int16_t)((lt + rt) >> 1);
 
     /* CSM mode: if CSM Key ON has occured, CSM Key OFF need to be sent       */
     /* only if Timer A does not overflow again (i.e CSM Key ON not set again) */
@@ -2218,3 +2238,120 @@ void gwenesis_ym2612_load_state() {
   bitmask = saveGwenesisStateGet(state, "bitmask");
   saveGwenesisStateGetBuffer(state, "OPNREGS", OPNREGS, sizeof(OPNREGS));
 }
+
+#endif /* !GWENESIS_USE_NUKED_OPN2 */
+
+/* ════════════════════════════════════════════════════════════════════
+ * Nuked-OPN2 backend
+ *
+ * Drop-in replacement for the legacy MAME-derived YM2612 above. We keep
+ * the same public API (YM2612Init, YM2612Config, YM2612ResetChip,
+ * YM2612Write, YM2612Read, ym2612_run, save/load_state) so genesis_run.c
+ * and gwenesis_bus.c don't need to change.
+ *
+ * Nuked-OPN2 advances 1 internal clock per OPN2_Clock() call (= 6 master
+ * clocks). One full chip output sample = 24 internal clocks = 144 master
+ * clocks, which matches the legacy ym2612->divisor of 144. We accumulate
+ * MOL/MOR over 24 cycles to integrate the discrete DAC into one PCM
+ * sample.
+ * ════════════════════════════════════════════════════════════════════ */
+#ifdef GWENESIS_USE_NUKED_OPN2
+
+#include <stdint.h>
+#include <string.h>
+#include <esp_attr.h>
+
+#include "ym2612.h"
+#include "gwenesis_bus.h"
+#include "gwenesis_savestate.h"
+#include "nuked_opn2/ym3438.h"
+
+/* Public state expected by genesis_run.c (still allocates these). */
+YM2612 *ym2612 = NULL;
+unsigned int *sin_tab = NULL;     /* unused by Nuked, kept for ABI */
+uint8_t      *OPNREGS = NULL;     /* unused by Nuked, kept for ABI */
+
+#define NUKED_DIVISOR            144   /* master cycles per output sample */
+#define NUKED_CLOCKS_PER_SAMPLE   24   /* internal clocks per sample */
+
+static ym3438_t s_chip;
+
+void YM2612Init(void)
+{
+    OPN2_SetChipType(ym3438_mode_ym2612);
+    OPN2_Reset(&s_chip);
+}
+
+void YM2612Config(unsigned char dac_bits)
+{
+    (void)dac_bits;
+    if (ym2612) ym2612->divisor = NUKED_DIVISOR;
+}
+
+void YM2612ResetChip(void)
+{
+    OPN2_SetChipType(ym3438_mode_ym2612);
+    OPN2_Reset(&s_chip);
+    if (ym2612) ym2612->divisor = NUKED_DIVISOR;
+}
+
+unsigned int YM2612Read(int target)
+{
+    if (ym2612_clock < target) ym2612_run(target);
+    return OPN2_Read(&s_chip, 0);
+}
+
+void YM2612Write(unsigned int a, unsigned int v, int target)
+{
+    if (ym2612_clock < target) ym2612_run(target);
+    OPN2_Write(&s_chip, a & 3, v & 0xff);
+}
+
+IRAM_ATTR void ym2612_run(int target)
+{
+    if (ym2612_clock >= target) return;
+
+    int divisor = (ym2612 && ym2612->divisor) ? (int)ym2612->divisor : NUKED_DIVISOR;
+    int prev_index = ym2612_index;
+    ym2612_index += (target - ym2612_clock) / divisor;
+
+    int n = ym2612_index - prev_index;
+    if (n <= 0) { ym2612_index = prev_index; return; }
+
+    int16_t *dst = gwenesis_ym2612_buffer + prev_index;
+    Bit16s out[2];
+
+    for (int i = 0; i < n; i++) {
+        int32_t l = 0, r = 0;
+        for (int j = 0; j < NUKED_CLOCKS_PER_SAMPLE; j++) {
+            OPN2_Clock(&s_chip, out);
+            l += out[0];
+            r += out[1];
+        }
+        /* Sum of 24 9-bit DAC samples per side ≈ ±6144 worst-case.
+         * Mono mix ((l+r)>>1) lands in ±6144 too. ×4 → ±24576, headroom
+         * to spare. Saturate to int16. */
+        int32_t mono = ((l + r) >> 1) << 2;
+        if (mono > 32767) mono = 32767;
+        else if (mono < -32768) mono = -32768;
+        dst[i] = (int16_t)mono;
+    }
+    ym2612_clock = ym2612_index * divisor;
+}
+
+/* Savestate stubs — Nuked has its own internal layout that differs from
+ * the legacy struct, so cross-core states are not compatible. Persist
+ * just the chip blob; loading an old-core save will simply reset audio. */
+void gwenesis_ym2612_save_state(void)
+{
+    SaveState *state = saveGwenesisStateOpenForWrite("ym2612");
+    saveGwenesisStateSetBuffer(state, "nuked_chip", &s_chip, sizeof(s_chip));
+}
+
+void gwenesis_ym2612_load_state(void)
+{
+    SaveState *state = saveGwenesisStateOpenForRead("ym2612");
+    saveGwenesisStateGetBuffer(state, "nuked_chip", &s_chip, sizeof(s_chip));
+}
+
+#endif /* GWENESIS_USE_NUKED_OPN2 */
