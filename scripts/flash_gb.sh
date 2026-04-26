@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Flash GB/GBC emulator (ota_1 @ 0x160000)
+# Flash GB/GBC emulator (ota_1 @ 0x3A0000)
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BINS="$ROOT/firmware"
@@ -9,5 +9,5 @@ echo "Flashing gb to $PORT"
 python -m esptool --chip esp32p4 -p "$PORT" -b 460800 \
     --before default_reset --after hard_reset write_flash \
     --flash_mode dio --flash_size 16MB --flash_freq 80m \
-    0x160000 "$BINS/gb_app.bin"
+    0x3A0000 "$BINS/gb_app.bin"
 echo "gb: FLASHED"

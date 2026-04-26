@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Flash SNES emulator (ota_10 @ 0x8C0000)
+# Flash SNES emulator (ota_10 @ 0xB00000)
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BINS="$ROOT/firmware"
@@ -9,5 +9,5 @@ echo "Flashing snes to $PORT"
 python -m esptool --chip esp32p4 -p "$PORT" -b 460800 \
     --before default_reset --after hard_reset write_flash \
     --flash_mode dio --flash_size 16MB --flash_freq 80m \
-    0x8C0000 "$BINS/snes_app.bin"
+    0xB00000 "$BINS/snes_app.bin"
 echo "snes: FLASHED"

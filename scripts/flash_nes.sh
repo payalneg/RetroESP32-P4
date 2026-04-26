@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Flash NES emulator (ota_0 @ 0x0C0000)
+# Flash NES emulator (ota_0 @ 0x300000)
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BINS="$ROOT/firmware"
@@ -9,5 +9,5 @@ echo "Flashing nes to $PORT"
 python -m esptool --chip esp32p4 -p "$PORT" -b 460800 \
     --before default_reset --after hard_reset write_flash \
     --flash_mode dio --flash_size 16MB --flash_freq 80m \
-    0x0C0000 "$BINS/nes_app.bin"
+    0x300000 "$BINS/nes_app.bin"
 echo "nes: FLASHED"

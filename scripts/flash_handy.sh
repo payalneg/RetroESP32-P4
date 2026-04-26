@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Flash Handy / Atari Lynx emulator (ota_6 @ 0x5F0000)
+# Flash Handy / Atari Lynx emulator (ota_6 @ 0x830000)
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BINS="$ROOT/firmware"
@@ -9,5 +9,5 @@ echo "Flashing handy to $PORT"
 python -m esptool --chip esp32p4 -p "$PORT" -b 460800 \
     --before default_reset --after hard_reset write_flash \
     --flash_mode dio --flash_size 16MB --flash_freq 80m \
-    0x5F0000 "$BINS/handy_app.bin"
+    0x830000 "$BINS/handy_app.bin"
 echo "handy: FLASHED"
