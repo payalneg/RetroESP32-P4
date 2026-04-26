@@ -42,8 +42,11 @@ CONFIG_FREERTOS_HZ=1000
 # Main task stack size (hardware init needs deep stack)
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
 
-# Console: UART0 only. Disable USB Serial JTAG secondary console
-# to prevent 50ms-per-char stalls when the USB host isn't reading.
+# Console: USB Serial JTAG (native USB of ESP32-P4) as PRIMARY.
+# Makes `printf` / ESP_LOG visible over USB-C without an external UART-USB
+# adapter. If the USB host isn't reading, writes drop (non-blocking) so
+# there are no 50 ms-per-char stalls like with the old UART+JTAG combo.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 
 # Log level
