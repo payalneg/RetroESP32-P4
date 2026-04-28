@@ -104,6 +104,14 @@ typedef struct {
 
 static QueueHandle_t audio_queue = NULL;
 
+/* Diagnostics — written by audio task / main loop, read by FPS log.
+ * Plain volatile is fine: torn reads at worst show a slightly stale
+ * counter and we only need them for periodic logging. */
+static volatile uint32_t aud_samples_written  = 0;  /* mono sample count handed to I2S */
+static volatile uint32_t aud_frames_processed = 0;  /* frames drained by audio task */
+static volatile uint32_t aud_frame_drops      = 0;  /* main-loop queue-full drops */
+static volatile uint32_t aud_submit_us        = 0;  /* time spent inside odroid_audio_submit */
+
 /* LFO PM table — declared extern in ym2612.h, we provide the definition */
 int32_t *lfo_pm_table = NULL;
 
@@ -416,11 +424,16 @@ static void genesis_audio_task(void *arg)
                 dest[i * 2 + 1] = (int16_t)mix;
             }
 
+            int64_t ts = esp_timer_get_time();
             odroid_audio_submit(dest, n);
+            aud_submit_us += (uint32_t)(esp_timer_get_time() - ts);
+            aud_samples_written += (uint32_t)n;
+
             src_off   += n;
             remaining -= n;
         }
 
+        aud_frames_processed++;
         dma_idx = (dma_idx + 1) % AUD_QUEUE_DEPTH;
     }
 
@@ -1129,8 +1142,10 @@ void genesis_run(const char *rom_path)
 
     /* ── Emulation loop ── */
     int64_t fps_timer = esp_timer_get_time();
-    int64_t frame_timer = esp_timer_get_time();
     const int64_t target_frame_us = REG1_PAL ? 20000 : 16667;
+    /* Absolute deadline for the *next* frame to finish by. We chase this
+     * each iteration so sub-tick rounding errors don't accumulate. */
+    int64_t next_deadline = esp_timer_get_time() + target_frame_us;
     int frame_no = 0;
 
     /* Profiling — per-component accumulators (microseconds).
@@ -1157,6 +1172,12 @@ void genesis_run(const char *rom_path)
     int64_t prof_input = 0, prof_present = 0, prof_aud_notify = 0, prof_sleep = 0;
     int prof_cnt = 0, prof_skip = 0;
     int prof_draw_cnt = 0;  /* frames where VDP actually rendered */
+
+    /* Previous-window snapshots for the audio diagnostic counters. */
+    uint32_t aud_prev_samples = aud_samples_written;
+    uint32_t aud_prev_frames  = aud_frames_processed;
+    uint32_t aud_prev_drops   = aud_frame_drops;
+    uint32_t aud_prev_submit  = aud_submit_us;
 
     odroid_gamepad_state gp_prev;
     odroid_input_gamepad_read(&gp_prev);
@@ -1187,7 +1208,7 @@ void genesis_run(const char *rom_path)
                 break;
             }
             fps_timer = esp_timer_get_time();
-            frame_timer = esp_timer_get_time();
+            next_deadline = fps_timer + target_frame_us;
             frame_no = 0;
         }
 
@@ -1348,6 +1369,7 @@ void genesis_run(const char *rom_path)
                 audio_frame_t drop;
                 xQueueReceive(audio_queue, &drop, 0);
                 xQueueSend(audio_queue, &r, 0);
+                aud_frame_drops++;
             }
         }
 
@@ -1361,19 +1383,30 @@ void genesis_run(const char *rom_path)
         prof_cnt++;
         if (!drawFrame) prof_skip++;
 
-        /* Frame pacing */
+        /* Frame pacing — chase an absolute deadline so sub-tick rounding
+         * errors don't accumulate. With 1 ms FreeRTOS ticks the previous
+         * approach (`vTaskDelay(pdMS_TO_TICKS(slack_us / 1000))`) lost
+         * up to 999 us per frame and the loop stabilised at ~77 fps,
+         * which oversaturated the audio queue → 16 drops/sec → crackle. */
         frame_counter++;
         frame_no++;
 
-        int64_t elapsed = t3 - frame_timer;
-        frame_timer = t3;
-
-        int64_t t_sleep0 = t3;
-        if (elapsed < target_frame_us) {
-            int sleep_us = (int)(target_frame_us - elapsed);
-            if (sleep_us > 500)
-                vTaskDelay(pdMS_TO_TICKS(sleep_us / 1000));
+        int64_t t_sleep0 = esp_timer_get_time();
+        int64_t to_sleep = next_deadline - t_sleep0;
+        if (to_sleep > 1500) {
+            /* Coarse part: whole milliseconds via FreeRTOS. */
+            uint32_t coarse_ms = (uint32_t)((to_sleep - 500) / 1000);
+            if (coarse_ms > 0) vTaskDelay(coarse_ms);
+            /* Fine part: spin-yield the remaining sub-ms slice. */
+            while (esp_timer_get_time() < next_deadline) {
+                taskYIELD();
+            }
+        } else if (to_sleep < -2 * target_frame_us) {
+            /* Fell more than two frames behind (e.g. paused under
+             * debugger) — resync instead of trying to catch up. */
+            next_deadline = t_sleep0;
         }
+        next_deadline += target_frame_us;
         prof_sleep += (esp_timer_get_time() - t_sleep0);
 
         /* ── FPS log (every ~2 seconds) ── */
@@ -1402,6 +1435,30 @@ void genesis_run(const char *rom_path)
                    prof_input * inv_cnt_ms, prof_sleep * inv_cnt_ms,
                    total_tracked * inv_cnt_ms,
                    (prof_cpu_acc + prof_vid_acc + prof_aud_acc) * inv_cnt_ms);
+
+            /* Audio pipeline health — sample throughput vs codec rate is
+             * the smoking gun for crackle: if aud_rate ≪ codec rate the
+             * I2S DMA is starving (auto_clear → repeat/silence). drops>0
+             * means main loop outran the audio task. submit_ms hints at
+             * how much of the audio task time blocks inside i2s_write. */
+            uint32_t cur_samples = aud_samples_written;
+            uint32_t cur_frames  = aud_frames_processed;
+            uint32_t cur_drops   = aud_frame_drops;
+            uint32_t cur_submit  = aud_submit_us;
+            float    secs        = (float)(now - fps_timer) / 1000000.0f;
+            uint32_t d_samples   = cur_samples - aud_prev_samples;
+            uint32_t d_frames    = cur_frames  - aud_prev_frames;
+            uint32_t d_drops     = cur_drops   - aud_prev_drops;
+            uint32_t d_submit    = cur_submit  - aud_prev_submit;
+            float    aud_rate    = (secs > 0.0f) ? (d_samples / secs) : 0.0f;
+            int      target_rate = REG1_PAL ? GWENESIS_AUDIO_FREQ_PAL : GWENESIS_AUDIO_FREQ_NTSC;
+            printf("  AUD:   rate=%.0f Hz (target %d)  task_frames=%u  drops=%u  submit=%.2fms/frame\n",
+                   aud_rate, target_rate, (unsigned)d_frames, (unsigned)d_drops,
+                   d_frames > 0 ? (float)d_submit / (1000.0f * d_frames) : 0.0f);
+            aud_prev_samples = cur_samples;
+            aud_prev_frames  = cur_frames;
+            aud_prev_drops   = cur_drops;
+            aud_prev_submit  = cur_submit;
 
             prof_cpu_acc = prof_vid_acc = prof_aud_acc = 0;
             prof_m68k = prof_z80 = prof_sn76489 = prof_ym2612 = prof_vdp = 0;
