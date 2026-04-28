@@ -24,5 +24,6 @@ target_compile_options(${COMPONENT_LIB} PRIVATE -O3 -Wno-unused-const-variable -
 target_compile_definitions(${COMPONENT_LIB} PRIVATE GWENESIS_AUDIO_ACCURATE=0)
 
 # Use Nuked-OPN2 (cycle-accurate die-shot core) instead of legacy MAME
-# YM2612. Comment the line below to fall back to ym2612.c.
-target_compile_definitions(${COMPONENT_LIB} PRIVATE GWENESIS_USE_NUKED_OPN2=1)
+# YM2612. Re-enable by uncommenting; left off until the Nuked path is
+# audio-clean (timing/divisor issue produced 7× chip-speed playback).
+# target_compile_definitions(${COMPONENT_LIB} PRIVATE GWENESIS_USE_NUKED_OPN2=1)

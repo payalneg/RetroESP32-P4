@@ -49,16 +49,6 @@ static const char *TAG = "GENESIS_RUN";
 #define AUDIO_SAMPLE_RATE 53267    /* GWENESIS_AUDIO_FREQ_NTSC — full native rate */
 #define AUDIO_FRAG_SIZE   512
 
-/* I2S/codec output rate. Real YM2612 generates at ~53267 Hz; we resample
- * inside the audio task so the codec can sit on a clean 48 kHz PLL. */
-#define OUTPUT_AUDIO_RATE 48000
-
-/* 1-pole IIR low-pass coefficient (Q16). cutoff ≈ 12 kHz at fs=53267:
- *   alpha = 1 - exp(-2*pi*fc/fs) ≈ 0.757
- *   alpha_q16 = round(0.757 * 65536) = 49612
- * Tames high-frequency hiss & aliasing without dulling the FM. */
-#define LP_ALPHA_Q16      49612
-
 #ifndef GWENESIS_AUDIO_ACCURATE
 #define GWENESIS_AUDIO_ACCURATE 0
 #endif
@@ -113,14 +103,6 @@ typedef struct {
 } audio_frame_t;
 
 static QueueHandle_t audio_queue = NULL;
-
-/* Resampler state (from native gwenesis rate to OUTPUT_AUDIO_RATE).
- * phase_q16 is the fractional read position within the current input
- * frame. Carry across frames is intentionally not preserved — each
- * audio frame is independent, and resetting at the boundary causes a
- * sub-sample misalignment too small to hear. */
-static int32_t resample_ratio_q16 = 0;
-static int32_t resample_lp_state  = 0;
 
 /* LFO PM table — declared extern in ym2612.h, we provide the definition */
 int32_t *lfo_pm_table = NULL;
@@ -398,11 +380,10 @@ static void genesis_video_task(void *arg)
 
 /* ─── Audio Task (Core 1) ──────────────────────────────────────────
  *
- * Pipeline per audio frame:
- *   1. (sn[i] + ym[i]) >> 1            — mix with 6 dB headroom
- *   2. 1-pole IIR low-pass             — taming aliasing & hiss
- *   3. Linear interpolating resample   — native rate → OUTPUT_AUDIO_RATE
- *   4. Hand to I2S via odroid_audio_submit
+ * Mix (sn[i] + ym[i]) >> 1 into stereo-interleaved int16 frames at the
+ * native gwenesis sample rate (≈53267 NTSC / 53203 PAL) and hand them
+ * to I2S. The codec is initialised at the same native rate, so no
+ * resampling happens here.
  *
  * The frame descriptor (sn/ym pool pointers) is owned by us until the
  * next frame, so there is no shared-buffer race with main loop.
@@ -417,54 +398,28 @@ static void genesis_audio_task(void *arg)
         if (xQueueReceive(audio_queue, &frame, portMAX_DELAY) != pdTRUE) continue;
         if (genesis_quit_flag) break;
 
-        int input_len = frame.sn_len > frame.ym_len ? frame.sn_len : frame.ym_len;
-        if (input_len <= 1) continue;
+        int audio_len = frame.sn_len > frame.ym_len ? frame.sn_len : frame.ym_len;
+        if (audio_len <= 0) continue;
 
         int16_t *dest = audio_dma_buf[dma_idx];
-        const int dma_capacity = AUDIO_FRAG_SIZE; /* stereo frames per DMA buf */
+        int remaining = audio_len;
+        int src_off = 0;
 
-        /* Walk the input frame at native rate, emit output at OUTPUT_AUDIO_RATE.
-         * phase_q16 is in input-sample units, advanced by ratio_q16 per
-         * output sample. Pre-applies low-pass IIR to each input sample
-         * once, then linearly interpolates between filtered neighbours. */
-        int32_t phase_q16 = 0;
-        int last_filtered_idx = -1;
-        int32_t s0 = 0, s1 = 0;
-        int out_count = 0;
+        while (remaining > 0) {
+            int n = (remaining < AUDIO_FRAG_SIZE) ? remaining : AUDIO_FRAG_SIZE;
 
-        while ((phase_q16 >> 16) < input_len - 1) {
-            int idx = phase_q16 >> 16;
-            int frac = phase_q16 & 0xFFFF;
-
-            /* Advance LP filter up through idx+1 (lazy, only when needed). */
-            while (last_filtered_idx < idx + 1) {
-                int next = last_filtered_idx + 1;
-                int32_t sn = (next < frame.sn_len) ? frame.sn[next] : 0;
-                int32_t ym = (next < frame.ym_len) ? frame.ym[next] : 0;
-                int32_t mix = (sn + ym) >> 1;
-                resample_lp_state += ((mix - resample_lp_state) * LP_ALPHA_Q16) >> 16;
-                s0 = s1;
-                s1 = resample_lp_state;
-                last_filtered_idx = next;
+            for (int i = 0; i < n; i++) {
+                int32_t sn = (src_off + i < frame.sn_len) ? frame.sn[src_off + i] : 0;
+                int32_t ym = (src_off + i < frame.ym_len) ? frame.ym[src_off + i] : 0;
+                int32_t mix = (sn + ym) >> 1;     /* 6 dB headroom, no clip */
+                dest[i * 2 + 0] = (int16_t)mix;
+                dest[i * 2 + 1] = (int16_t)mix;
             }
 
-            int32_t interp = s0 + (((s1 - s0) * frac) >> 16);
-            if (interp > 32767) interp = 32767;
-            else if (interp < -32768) interp = -32768;
-
-            dest[out_count * 2 + 0] = (int16_t)interp;
-            dest[out_count * 2 + 1] = (int16_t)interp;
-            out_count++;
-
-            if (out_count == dma_capacity) {
-                odroid_audio_submit(dest, out_count);
-                out_count = 0;
-            }
-
-            phase_q16 += resample_ratio_q16;
+            odroid_audio_submit(dest, n);
+            src_off   += n;
+            remaining -= n;
         }
-
-        if (out_count > 0) odroid_audio_submit(dest, out_count);
 
         dma_idx = (dma_idx + 1) % AUD_QUEUE_DEPTH;
     }
@@ -1133,13 +1088,10 @@ void genesis_run(const char *rom_path)
 
     /* ── Audio init ──
      * gwenesis synthesises at native rate (~53267/53203 Hz NTSC/PAL).
-     * The codec runs at a clean 48 kHz; audio task resamples between. */
-    int input_audio_rate = REG1_PAL ? GWENESIS_AUDIO_FREQ_PAL : GWENESIS_AUDIO_FREQ_NTSC;
-    resample_ratio_q16 = (int32_t)(((int64_t)input_audio_rate << 16) / OUTPUT_AUDIO_RATE);
-    resample_lp_state  = 0;
-    odroid_audio_init(OUTPUT_AUDIO_RATE);
-    ESP_LOGI(TAG, "Audio: input %d Hz → output %d Hz (ratio Q16=%d)",
-             input_audio_rate, OUTPUT_AUDIO_RATE, (int)resample_ratio_q16);
+     * The codec runs at the same rate so no resampling is needed. */
+    int audio_rate = REG1_PAL ? GWENESIS_AUDIO_FREQ_PAL : GWENESIS_AUDIO_FREQ_NTSC;
+    odroid_audio_init(audio_rate);
+    ESP_LOGI(TAG, "Audio sample rate: %d Hz", audio_rate);
 
     /* Sidebar MENU/VOL button labels disabled (menu opens via START+SELECT).
      * Clear the LCD so any residual labels from a previous firmware are wiped. */
