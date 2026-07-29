@@ -27,9 +27,16 @@ void odroid_system_init(void);
 void odroid_system_application_set(int slot);
 
 /**
- * @brief Enter deep sleep (stub on P4).
+ * @brief Power the board off by entering deep sleep.
+ *
+ * Turns off LCD backlight + audio PA, holds the ESP32-C6 coprocessor
+ * in reset, then calls esp_deep_sleep_start(). On Guition JC4880P443C
+ * the IP5306 PMIC detects the drop in load (<45 mA for ~32 s) and cuts
+ * Vout entirely. Wake by pressing SW1 (cold boot).
+ *
+ * Does not return.
  */
-void odroid_system_sleep(void);
+void odroid_system_sleep(void) __attribute__((noreturn));
 
 /**
  * @brief Set the indicator LED (stub on P4 — no LED).

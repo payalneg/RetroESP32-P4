@@ -47,6 +47,12 @@ void    odroid_settings_Backlight_set(int32_t value);
 int32_t odroid_settings_GenFrameskip_get(void);
 void    odroid_settings_GenFrameskip_set(int32_t value);
 
+/* Auto power-off timeout in minutes (0 = disabled).
+ * Applied centrally in odroid_input_gamepad_read() — covers both the
+ * launcher and every emulator. */
+int32_t odroid_settings_PowerOffTimeoutMin_get(void);
+void    odroid_settings_PowerOffTimeoutMin_set(int32_t value);
+
 /* ROM file path (last launched ROM) */
 char*   odroid_settings_RomFilePath_get(void);
 void    odroid_settings_RomFilePath_set(const char* path);

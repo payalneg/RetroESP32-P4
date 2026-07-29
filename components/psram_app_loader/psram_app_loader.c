@@ -100,6 +100,20 @@ static int64_t svc_get_time_us(void) {
     return esp_timer_get_time();
 }
 
+/* Wrapper: apply volume to ES8311 codec + persist to NVS */
+static void svc_audio_set_volume(int32_t level) {
+    odroid_audio_volume_set((int)level);
+    odroid_settings_Volume_set(level);
+}
+
+/* Wrapper: apply backlight via LEDC + persist to NVS */
+static void svc_display_set_brightness(int32_t level) {
+    if (level < 0) level = 0;
+    if (level > 9) level = 9;
+    odroid_display_set_backlight((int)level);
+    odroid_settings_Backlight_set(level);
+}
+
 /* Wrapper: heap_caps_malloc */
 static void *svc_mem_caps_alloc(size_t size, uint32_t caps) {
     /* Translate PAPP capability flags to ESP-IDF heap capability flags */
@@ -398,6 +412,10 @@ static void populate_services(app_services_t *svc) {
     svc->settings_brightness_get = odroid_settings_Backlight_get;
     svc->settings_brightness_set = odroid_settings_Backlight_set;
 
+    /* Live apply (ABI v2) */
+    svc->audio_set_volume        = svc_audio_set_volume;
+    svc->display_set_brightness  = svc_display_set_brightness;
+
     /* FreeRTOS tasks */
     svc->task_create = svc_task_create;
     svc->task_delete = svc_task_delete;
@@ -436,12 +454,14 @@ esp_err_t psram_app_load(const char *path, psram_app_handle_t *out_handle) {
         fclose(f);
         return ESP_ERR_INVALID_ARG;
     }
-    if (hdr.version != PAPP_ABI_VERSION) {
-        ESP_LOGE(TAG, "ABI version mismatch: app=%lu loader=%d",
+    if (hdr.version > PAPP_ABI_VERSION) {
+        ESP_LOGE(TAG, "App ABI v%lu newer than loader v%d — rebuild launcher",
                  (unsigned long)hdr.version, PAPP_ABI_VERSION);
         fclose(f);
         return ESP_ERR_INVALID_VERSION;
     }
+    /* Older apps are accepted: new app_services_t fields are appended to
+     * the end, so v1 apps simply ignore the tail. */
     if (hdr.text_size == 0) {
         ESP_LOGE(TAG, "text_size is 0");
         fclose(f);

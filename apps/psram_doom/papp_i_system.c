@@ -21,6 +21,7 @@
 extern const app_services_t *_papp_svc;
 extern volatile int papp_exit_requested;
 extern void app_return_to_launcher(void);
+extern void papp_overlay_show(void);
 
 /* ── Input keymap ────────────────────────────────────────────────────── */
 
@@ -31,20 +32,28 @@ typedef struct {
     int *key;       /* pointer to Doom key variable */
 } doom_keymap_t;
 
+/* Sega 6-button physical labels → PAPP_INPUT_* (see odroid_input.c:135-140):
+ *   Sega A → PAPP_INPUT_X
+ *   Sega B → PAPP_INPUT_A
+ *   Sega C → PAPP_INPUT_B
+ *   Sega X → PAPP_INPUT_Y
+ *   Sega Y → PAPP_INPUT_R
+ *   Sega Z → PAPP_INPUT_L  (unused)
+ *   START+SELECT → PAPP_INPUT_MENU (synthesised in input layer) */
 static const doom_keymap_t keymap[] = {
     {PAPP_INPUT_UP,     &key_up},
     {PAPP_INPUT_DOWN,   &key_down},
     {PAPP_INPUT_LEFT,   &key_left},
     {PAPP_INPUT_RIGHT,  &key_right},
-    {PAPP_INPUT_A,      &key_fire},
-    {PAPP_INPUT_A,      &key_enter},
-    {PAPP_INPUT_B,      &key_speed},
-    {PAPP_INPUT_B,      &key_strafe},
+    {PAPP_INPUT_X,      &key_fire},          /* Sega A — fire / menu OK */
+    {PAPP_INPUT_X,      &key_enter},
+    {PAPP_INPUT_A,      &key_speed},         /* Sega B — run + strafe */
+    {PAPP_INPUT_A,      &key_strafe},
+    {PAPP_INPUT_B,      &key_use},           /* Sega C — open door / menu back */
     {PAPP_INPUT_B,      &key_backspace},
-    {PAPP_INPUT_MENU,   &key_escape},
-    {PAPP_INPUT_Y,      &key_map},
-    {PAPP_INPUT_START,  &key_use},
-    {PAPP_INPUT_SELECT, &key_weapontoggle},
+    {PAPP_INPUT_Y,      &key_map},           /* Sega X — automap */
+    {PAPP_INPUT_R,      &key_weapontoggle},  /* Sega Y — next weapon */
+    {PAPP_INPUT_START,  &key_escape},        /* START — main menu */
 };
 
 #define NUM_KEYS (sizeof(keymap) / sizeof(keymap[0]))
@@ -63,6 +72,20 @@ void I_StartTic(void)
     if (papp_exit_requested) {
         app_return_to_launcher();
     }
+
+    /* START+SELECT → in-game overlay (volume / brightness). The input layer
+     * has already synthesised PAPP_INPUT_MENU and suppressed the individual
+     * START/SELECT bits, so we can react on the rising edge cleanly. */
+    static int prev_menu = 0;
+    if (state.values[PAPP_INPUT_MENU] && !prev_menu) {
+        prev_menu = 1;
+        papp_overlay_show();
+        /* Forget every key state — otherwise a key still held when overlay
+         * opened will fire a fake keyup the moment we return. */
+        memset(prev_vals, 0, sizeof(prev_vals));
+        return;
+    }
+    prev_menu = state.values[PAPP_INPUT_MENU];
 
     /* Generate key events for changed buttons */
     for (int i = 0; i < (int)NUM_KEYS; i++) {

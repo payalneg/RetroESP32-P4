@@ -28,8 +28,9 @@ extern int SCREENHEIGHT;
 static uint16_t palette_lut[256];
 int current_palette = 0;
 
-/* Frame conversion buffer (allocated in PSRAM) */
-static uint16_t *s_conv_buf = NULL;
+/* Frame conversion buffer (allocated in PSRAM) — exposed to overlay */
+uint16_t *papp_conv_buf = NULL;
+#define s_conv_buf papp_conv_buf
 
 /* Surface structure for retro-go compatibility in stubs */
 static uint16_t surface_palette[256];

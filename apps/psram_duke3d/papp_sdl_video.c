@@ -26,8 +26,9 @@ int16_t lcdpal[256];
 /* The primary surface — pointed to by display.c's `surface` global */
 SDL_Surface *primary_surface = NULL;
 
-/* Conversion buffer for 8bpp → RGB565 */
-static uint16_t *s_conv_buf = NULL;
+/* Conversion buffer for 8bpp → RGB565 — exposed to overlay */
+uint16_t *papp_conv_buf = NULL;
+#define s_conv_buf papp_conv_buf
 
 /* Persistent pixel format and palette for the primary surface */
 static SDL_PixelFormat s_pixel_format;

@@ -4,10 +4,11 @@ CONFIG_IDF_TARGET="esp32p4"
 # Board selection
 CONFIG_BOARD_GUITON_P4_43=y
 
-# Chip revision — support rev <3.0 (e.g. v1.3)
+# Chip revision — board is rev ≥ 1 (e.g. v1.3). Raising the minimum to rev1
+# unlocks 80 MHz flash (the 80M option depends on !REV_MIN_0).
+# NOTE: firmware will NOT boot on rev 0.0 silicon.
 CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
-CONFIG_ESP32P4_REV_MIN_FULL=0
-CONFIG_ESP_REV_MIN_FULL=0
+CONFIG_ESP32P4_REV_MIN_1=y
 
 # CPU frequency — 400 MHz (EXPERIMENTAL on rev <3.0).
 # IDF default for rev <3.0 is 360 MHz; 400 MHz requires a chip qualified by
@@ -30,6 +31,13 @@ CONFIG_SOC_MIPI_DSI_SUPPORTED=y
 
 # Flash size
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
+# Flash interface — QIO @ 80 MHz (requires rev ≥ 1). The 2nd-stage bootloader
+# built here initialises the SPI flash for the WHOLE device; every OTA app
+# (launcher + all emulators) inherits this speed via XIP, since flash is not
+# re-initialised on the bootloader→app jump. DIO@40M → QIO@80M.
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 
 # Custom partition table (factory + OTA slots)
 CONFIG_PARTITION_TABLE_CUSTOM=y

@@ -14,10 +14,12 @@
 #include "ppa_engine.h"
 #include "gamepad.h"
 #include "audio.h"
+#include "odroid_display.h"
 
 #include <string.h>
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_sleep.h"
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
@@ -109,9 +111,48 @@ void odroid_system_application_set(int slot)
     ESP_LOGW(TAG, "Application set to slot %d (stub — emulator launch not yet implemented)", slot);
 }
 
+/* ─── Power-off (deep sleep) ──────────────────────────────────────
+ * Drops into deep sleep with backlight + audio PA disabled, and the
+ * ESP32-C6 coprocessor held in reset so its WiFi / SDIO stack stops
+ * drawing current.
+ *
+ * On Guition JC4880P443C the on-board PMIC (IP5306 clone, no I2C on
+ * current rev) auto-cuts its boost output ~32 s after total load drops
+ * below ~45 mA. Deep sleep + C6-RST held + backlight off + PA muted
+ * brings the load well under that threshold, so the board fully powers
+ * off about half a minute after this function is called.
+ *
+ * Wake-up: press SW1 → IP5306 re-enables Vout → bootloader from scratch.
+ */
 void odroid_system_sleep(void)
 {
-    ESP_LOGW(TAG, "odroid_system_sleep() called — no deep sleep on P4, doing nothing");
+    ESP_LOGW(TAG, "Entering deep sleep — board will fully power off after IP5306 auto-cut");
+
+    /* Kill backlight so there's no white flash / glow during sleep */
+    ili9341_poweroff();
+
+    /* Mute ES8311 PA so the audio path draws no idle current */
+    gpio_set_direction((gpio_num_t)AUDIO_PA_IO, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)AUDIO_PA_IO, 0);
+    gpio_hold_en((gpio_num_t)AUDIO_PA_IO);
+
+    /* Hold ESP32-C6 coprocessor in reset so its WiFi / SDIO stack stops
+     * consuming current. Active-low: 0 = reset held. */
+    gpio_reset_pin((gpio_num_t)C6_RESET_GPIO);
+    gpio_set_direction((gpio_num_t)C6_RESET_GPIO, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)C6_RESET_GPIO, 0);
+    gpio_hold_en((gpio_num_t)C6_RESET_GPIO);
+    ESP_LOGI(TAG, "Held ESP32-C6 in reset (GPIO %d)", C6_RESET_GPIO);
+
+    /* Per-pin gpio_hold_en() above is sufficient on ESP32-P4 — the SoC
+     * supports single-IO hold in deep sleep (SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP). */
+
+    /* Small delay so the LCD blank frame reaches the panel and the C6
+     * transitions into reset before the MCU dies. */
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    esp_deep_sleep_start();
+    while (1) {}
 }
 
 void odroid_system_led_set(int value)

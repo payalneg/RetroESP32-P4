@@ -111,6 +111,23 @@ void odroid_settings_GenFrameskip_set(int32_t value)
     nvs_set_i32_commit("GenFrameskip", value);
 }
 
+/* ─── Auto power-off timeout (minutes) ────────────────────────── */
+
+int32_t odroid_settings_PowerOffTimeoutMin_get(void)
+{
+    int32_t v = nvs_get_i32_default("PwrOffMin", 0);  /* 0 = disabled */
+    if (v < 0) v = 0;
+    if (v > 120) v = 120;
+    return v;
+}
+
+void odroid_settings_PowerOffTimeoutMin_set(int32_t value)
+{
+    if (value < 0) value = 0;
+    if (value > 120) value = 120;
+    nvs_set_i32_commit("PwrOffMin", value);
+}
+
 /* ─── ROM File Path ───────────────────────────────────────────── */
 
 static char s_rom_path[256] = "";

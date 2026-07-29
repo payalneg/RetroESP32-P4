@@ -115,6 +115,17 @@ extern bool odroid_input_touch_buttons_disable;
  */
 void odroid_paddle_adc_init(void);
 
+/**
+ * @brief Re-read the auto power-off timeout (NVS "PwrOffMin") and reset
+ *        the inactivity counter.
+ *
+ * The timeout is otherwise loaded lazily on the first
+ * odroid_input_gamepad_read() call. The launcher calls this after the
+ * user changes the value in the SETTINGS menu, so the new value takes
+ * effect immediately without rebooting.
+ */
+void odroid_input_idle_timeout_refresh(void);
+
 #ifdef __cplusplus
 }
 #endif

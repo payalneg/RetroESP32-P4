@@ -21,6 +21,8 @@
  */
 
 #include "odroid_input.h"
+#include "odroid_settings.h"
+#include "odroid_system.h"
 #include "pins_config.h"
 #include "gamepad.h"
 
@@ -34,6 +36,51 @@
 
 static const char *TAG = "odroid_input";
 static bool s_initialized = false;
+
+/* ─── Auto power-off on inactivity ─────────────────────────────
+ * Centralised here so the launcher and every emulator inherit the
+ * behaviour from a single read path.  Timeout is read from NVS lazily
+ * on the first read; the launcher calls _refresh() after the user
+ * changes the value. */
+static int64_t s_idle_timeout_us = 0;          /* 0 = disabled */
+static int64_t s_last_input_us   = 0;
+static bool    s_idle_timeout_loaded = false;
+
+static void idle_load_timeout_from_nvs(void)
+{
+    int32_t min = odroid_settings_PowerOffTimeoutMin_get();
+    s_idle_timeout_us = (int64_t)min * 60 * 1000000LL;
+    s_last_input_us   = esp_timer_get_time();
+    s_idle_timeout_loaded = true;
+    ESP_LOGI(TAG, "Auto power-off timeout: %d min%s",
+             (int)min, min > 0 ? "" : " (disabled)");
+}
+
+void odroid_input_idle_timeout_refresh(void)
+{
+    idle_load_timeout_from_nvs();
+}
+
+static void idle_check(const odroid_gamepad_state *state)
+{
+    if (!s_idle_timeout_loaded) idle_load_timeout_from_nvs();
+    if (s_idle_timeout_us <= 0) return;
+
+    /* Any active button resets the inactivity counter. */
+    for (int i = 0; i < ODROID_INPUT_MAX; i++) {
+        if (state->values[i]) {
+            s_last_input_us = esp_timer_get_time();
+            return;
+        }
+    }
+
+    int64_t idle = esp_timer_get_time() - s_last_input_us;
+    if (idle >= s_idle_timeout_us) {
+        ESP_LOGW(TAG, "Idle for %lld s — powering off",
+                 (long long)(idle / 1000000));
+        odroid_system_sleep();   /* does not return */
+    }
+}
 
 /* GPIO 52 is now a digital SELECT button (see pins_config.h), no longer a paddle ADC.
  * odroid_paddle_adc_raw is kept as a stub so consumers (Handy/Stella) still link. */
@@ -194,6 +241,10 @@ void odroid_input_gamepad_read(odroid_gamepad_state *state)
         state->values[ODROID_INPUT_START]  = 0;
         state->values[ODROID_INPUT_SELECT] = 0;
     }
+
+    /* Auto power-off on inactivity — runs after all button mapping so
+     * MENU/VOLUME synthesised from START+SELECT count as activity. */
+    idle_check(state);
 }
 
 odroid_gamepad_state odroid_input_read_raw(void)

@@ -73,6 +73,10 @@
 #define GP_GPIO_SELECT  52   /* physical SELECT button (active low) */
 #endif
 
+/* ESP32-C6 coprocessor reset line (ESP-Hosted Slot-1 default on P4).
+ * Active-low — drive LOW to hold C6 in reset (stops WiFi, drops current). */
+#define C6_RESET_GPIO  54
+
 /* SD MMC Pins (same for both boards) */
 #define SD_MMC_CLK  43
 #define SD_MMC_CMD  44

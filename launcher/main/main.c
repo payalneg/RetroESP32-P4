@@ -804,6 +804,22 @@
     // printf("\n----- %s END -----", __func__);
   }
 
+  /* Available auto power-off timeout steps (minutes, 0 = disabled). */
+  static const int32_t POWER_OFF_STEPS[] = {0, 1, 5, 10, 30, 60};
+  static const int POWER_OFF_STEPS_N =
+      (int)(sizeof(POWER_OFF_STEPS) / sizeof(POWER_OFF_STEPS[0]));
+
+  static int power_off_step_index(int32_t mins) {
+    for (int i = 0; i < POWER_OFF_STEPS_N; i++)
+      if (POWER_OFF_STEPS[i] == mins) return i;
+    return 0;
+  }
+
+  static void power_off_apply(int32_t mins) {
+    odroid_settings_PowerOffTimeoutMin_set(mins);
+    odroid_input_idle_timeout_refresh();
+  }
+
   void draw_settings() {
     int x = ORIGIN.x;
     int y = POS.y + 92;
@@ -833,6 +849,16 @@
       draw_text(x, y, label, false, SETTING == 3 ? true : false, false);
     } else {
       draw_text(x, y, (char *)"WIFI UPLOAD", false, SETTING == 3 ? true : false, false);
+    }
+
+    y+=42;
+    draw_mask(x,y-1,400,38);
+    {
+      int32_t v = odroid_settings_PowerOffTimeoutMin_get();
+      char label[48];
+      if (v == 0) snprintf(label, sizeof(label), "POWER OFF  OFF");
+      else        snprintf(label, sizeof(label), "POWER OFF  %d MIN", (int)v);
+      draw_text(x, y, label, false, SETTING == 4 ? true : false, false);
     }
 
     display_flush();
@@ -4846,6 +4872,14 @@
             /* Settings adjustments: LEFT decreases */
             if (SETTING == 1 && VOLUME > 0) { VOLUME--; set_volume(); usleep(200000); }
             if (SETTING == 2 && BRIGHTNESS > 0) { BRIGHTNESS--; set_brightness(); usleep(200000); }
+            if (SETTING == 4) {
+              int32_t cur = odroid_settings_PowerOffTimeoutMin_get();
+              int idx = power_off_step_index(cur);
+              idx = (idx - 1 + POWER_OFF_STEPS_N) % POWER_OFF_STEPS_N;
+              power_off_apply(POWER_OFF_STEPS[idx]);
+              draw_settings();
+              usleep(200000);
+            }
           }
           usleep(100000);
         }
@@ -4860,6 +4894,14 @@
           } else if (STEP == 0) {
             if (SETTING == 1 && VOLUME < 8) { VOLUME++; set_volume(); usleep(200000); }
             if (SETTING == 2 && BRIGHTNESS < (BRIGHTNESS_COUNT-1)) { BRIGHTNESS++; set_brightness(); usleep(200000); }
+            if (SETTING == 4) {
+              int32_t cur = odroid_settings_PowerOffTimeoutMin_get();
+              int idx = power_off_step_index(cur);
+              idx = (idx + 1) % POWER_OFF_STEPS_N;
+              power_off_apply(POWER_OFF_STEPS[idx]);
+              draw_settings();
+              usleep(200000);
+            }
           }
           usleep(100000);
         }
@@ -4868,7 +4910,7 @@
         if (gamepad.values[ODROID_INPUT_UP]) {
           if (STEP == 0) {
             SETTING--;
-            if (SETTING < 0) SETTING = 3;
+            if (SETTING < 0) SETTING = 4;
             draw_settings();
           }
           usleep(200000);
@@ -4877,7 +4919,7 @@
         if (gamepad.values[ODROID_INPUT_DOWN]) {
           if (STEP == 0) {
             SETTING++;
-            if (SETTING > 3) SETTING = 0;
+            if (SETTING > 4) SETTING = 0;
             draw_settings();
           }
           usleep(200000);
@@ -4895,6 +4937,13 @@
               /* Full-screen takeover — rebuild the carousel from scratch. */
               clear_screen();
               restore_layout();
+            } else if (SETTING == 4) {
+              /* Cycle power-off timeout on A, like RIGHT */
+              int32_t cur = odroid_settings_PowerOffTimeoutMin_get();
+              int idx = power_off_step_index(cur);
+              idx = (idx + 1) % POWER_OFF_STEPS_N;
+              power_off_apply(POWER_OFF_STEPS[idx]);
+              draw_settings();
             }
           } else if (STEP >= 3) {
             /* Enter ROM browser for emulator systems */

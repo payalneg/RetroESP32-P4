@@ -22,7 +22,7 @@ extern "C" {
 /* ── .papp Binary Format ─────────────────────────────────────────────── */
 
 #define PAPP_MAGIC       0x50415050   /* "PAPP" in little-endian */
-#define PAPP_ABI_VERSION 1
+#define PAPP_ABI_VERSION 2
 #define PAPP_HEADER_SIZE 32
 
 typedef struct __attribute__((packed)) {
@@ -130,6 +130,11 @@ typedef struct {
     void    (*settings_volume_set)(int32_t level);
     int32_t (*settings_brightness_get)(void);
     void    (*settings_brightness_set)(int32_t level);
+
+    /* ── Live apply (ABI v2): change HW + persist in one call ─────────── */
+    /* Volume: 0..20 (ODROID_VOLUME_LEVEL_COUNT-1), Brightness: 0..9 */
+    void (*audio_set_volume)(int32_t level);
+    void (*display_set_brightness)(int32_t level);
 
     /* ── FreeRTOS Tasks ──────────────────────────────────────────────── */
     int  (*task_create)(void (*fn)(void *), const char *name,

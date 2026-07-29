@@ -28,6 +28,7 @@
 
 extern const app_services_t *_papp_svc;
 extern volatile int papp_exit_requested;
+extern void papp_overlay_show(void);
 
 /* keyMode: 0 = normal, 1 = menu mode. Used by menues.c */
 int keyMode = 0;
@@ -37,16 +38,21 @@ typedef struct {
     SDLKey sdlkey;    /* SDLK_xxx for the scancode table */
 } PadKeyMap;
 
+/* Sega 6-button physical labels → PAPP_INPUT_* (see odroid_input.c:135-140):
+ *   Sega A → PAPP_INPUT_X,  Sega B → PAPP_INPUT_A,  Sega C → PAPP_INPUT_B,
+ *   Sega X → PAPP_INPUT_Y,  Sega Y → PAPP_INPUT_R,  Sega Z → PAPP_INPUT_L,
+ *   START+SELECT → PAPP_INPUT_MENU (synthesised in input layer). */
 static const PadKeyMap keymap[] = {
     { PAPP_INPUT_UP,      SDLK_UP     },
     { PAPP_INPUT_DOWN,    SDLK_DOWN   },
     { PAPP_INPUT_LEFT,    SDLK_LEFT   },
     { PAPP_INPUT_RIGHT,   SDLK_RIGHT  },
-    { PAPP_INPUT_A,       SDLK_LCTRL  },  /* fire */
-    { PAPP_INPUT_B,       SDLK_SPACE  },  /* open doors/switches */
-    { PAPP_INPUT_X,       SDLK_a      },  /* jump */
-    { PAPP_INPUT_Y,       SDLK_z      },  /* crouch */
-    /* L/R handled separately for weapon cycling */
+    { PAPP_INPUT_X,       SDLK_LCTRL  },  /* Sega A — fire */
+    { PAPP_INPUT_A,       SDLK_a      },  /* Sega B — jump */
+    { PAPP_INPUT_B,       SDLK_SPACE  },  /* Sega C — use / open doors */
+    { PAPP_INPUT_Y,       SDLK_z      },  /* Sega X — crouch */
+    /* Sega Y (PAPP_R) — next weapon, Sega Z (PAPP_L) — prev weapon
+     * handled separately below for cycling logic */
     { PAPP_INPUT_START,   SDLK_ESCAPE },  /* menu */
     { PAPP_INPUT_SELECT,  SDLK_TAB    },  /* automap */
 };
@@ -111,6 +117,21 @@ static void poll_gamepad(void)
 {
     papp_gamepad_state_t state;
     _papp_svc->input_gamepad_read(&state);
+
+    /* START+SELECT → in-game overlay (volume / brightness). Input layer
+     * synthesises PAPP_INPUT_MENU and suppresses single START/SELECT. */
+    static int prev_menu = 0;
+    if (state.values[PAPP_INPUT_MENU] && !prev_menu) {
+        prev_menu = 1;
+        papp_overlay_show();
+        /* Reset all tracked state — any key still held when overlay opened
+         * would otherwise generate a spurious KEYUP on return. */
+        memset(s_prev_state, 0, sizeof(s_prev_state));
+        s_l_held_key = SDLK_UNKNOWN;
+        s_r_held_key = SDLK_UNKNOWN;
+        return;
+    }
+    prev_menu = state.values[PAPP_INPUT_MENU];
 
     /* Standard button mappings */
     for (int i = 0; i < (int)NUM_MAP; i++) {

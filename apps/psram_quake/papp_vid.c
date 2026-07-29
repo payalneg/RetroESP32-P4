@@ -25,8 +25,9 @@ static uint16_t palette_lut[256];
 static uint8_t current_palette[256 * 3];
 static bool palette_dirty = true;
 
-/* Frame conversion buffer (8bpp → RGB565, allocated in PSRAM) */
-static uint16_t *s_conv_buf = NULL;
+/* Frame conversion buffer (8bpp → RGB565, allocated in PSRAM) — exposed to overlay */
+uint16_t *papp_conv_buf = NULL;
+#define s_conv_buf papp_conv_buf
 
 /* Z-buffer and surfcache (allocated in PSRAM, replaces static BSS arrays) */
 static int16_t *s_zbuffer = NULL;
